@@ -513,7 +513,7 @@ fn drop_repeated_lines(text: &str) -> String {
 
 /// Fertige Antwort mit den zitierten Quellen. Zitiert das Modell nichts, gehen alle mit.
 fn finish(answer: &str, sources: &Sources) -> ChatResponse {
-    let answer = drop_repeated_lines(answer.trim());
+    let answer = strip_markdown(&drop_repeated_lines(answer.trim()));
     let answer = answer.trim();
     if answer.is_empty() || answer.starts_with(NOT_FOUND) {
         return ChatResponse {
@@ -569,17 +569,56 @@ pub fn cited_numbers(text: &str) -> BTreeSet<u32> {
     out
 }
 
-/// Pfad und Seite; Belege aus Lieferantenordnern mit Vermerk (Einkauf, nicht eigenes Angebot).
+/// Pfad und Seite, dazu ein Vermerk, wenn der Pfad die Art des Dokuments verrät ([`doc_note`]).
 fn place(hit: &Hit) -> String {
     let place = match hit.page {
         Some(p) => format!("{}, Seite {p}", hit.rel_path),
         None => hit.rel_path.clone(),
     };
-    if hit.rel_path.to_lowercase().contains("lieferant") {
-        format!("{place} (Lieferantenbeleg: Einkaufspreise)")
-    } else {
-        place
+    match doc_note(&hit.rel_path) {
+        Some(note) => format!("{place} ({note})"),
+        None => place,
     }
+}
+
+/// Belege von Lieferanten und Lohnunterlagen enthalten Preise, die keine eigenen Verkaufspreise
+/// sind; das Modell verwechselt sie sonst mit Angebotspreisen.
+fn doc_note(rel_path: &str) -> Option<&'static str> {
+    const SUPPLIER_FILES: [&str; 3] = ["auftragsbest", "lieferschein", "preisliste"];
+    const WAGE_FILES: [&str; 6] = [
+        "löhne",
+        "lohnliste",
+        "lohntabelle",
+        "lohnerhöhung",
+        "tariflohn",
+        "tarifvertrag",
+    ];
+    let path = rel_path.to_lowercase();
+    let file = path.rsplit('/').next().unwrap_or(&path);
+    if path.contains("lieferant") || SUPPLIER_FILES.iter().any(|k| file.contains(k)) {
+        Some("Lieferantenbeleg: Einkaufspreise")
+    } else if WAGE_FILES.iter().any(|k| file.contains(k)) {
+        Some("Lohnunterlage: Löhne der Mitarbeiter, keine Verkaufspreise")
+    } else {
+        None
+    }
+}
+
+/// Fettdruck und Überschriften (die App zeigt schlichten Text; das Modell hält sich nicht immer
+/// an die Anweisung).
+fn strip_markdown(text: &str) -> String {
+    text.replace("**", "")
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with('#') {
+                t.trim_start_matches('#').trim_start()
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Eintrag der Preis-Historie als Quelle.
@@ -737,7 +776,7 @@ So arbeitest du:
 - Ist ein Auszug abgeschnitten, lies die Seite mit `seite_lesen`.
 - Nach höchstens drei Runden mit Werkzeugen antwortest du.
 - Fragt der Nutzer, was wir angeboten, verlangt oder abgerechnet haben oder was eine Leistung bei uns kostet, nutze `preise_suchen` mit der Leistung oder dem Material (z. B. „Mauerscheiben 100/80 Sichtbeton“, ohne Kunde, Jahr oder das Wort Preis). Geht es um ein bestimmtes Projekt, nimm `suchen` mit Kunde und Ort.
-- Quellen mit dem Vermerk „Lieferantenbeleg: Einkaufspreise“ zeigen, was wir beim Lieferanten bezahlt haben, nicht was wir angeboten haben. Ist nach eigenen Preisen gefragt, nenne sie höchstens zusätzlich und ausdrücklich als Einkaufspreis. Eigene Angebote, Leistungsverzeichnisse, Rechnungen an Kunden und die Preis-Historie zeigen Verkaufspreise.
+- Quellen mit dem Vermerk „Lieferantenbeleg: Einkaufspreise“ zeigen, was wir beim Lieferanten bezahlt haben, nicht was wir angeboten haben. Ist nach eigenen Preisen gefragt, nenne sie höchstens zusätzlich und ausdrücklich als Einkaufspreis. Quellen mit dem Vermerk „Lohnunterlage“ zeigen Löhne der Mitarbeiter, keine Verrechnungssätze; nenne sie nicht als Preis. Eigene Angebote, Leistungsverzeichnisse, Rechnungen an Kunden und die Preis-Historie zeigen Verkaufspreise.
 
 Zahlen in den Quellen stehen im deutschen Format: Komma als Dezimaltrennzeichen, Punkt für Tausender (30,000 = 30; 1.075,00 = 1075).
 
@@ -1155,6 +1194,23 @@ mod tests {
         assert_eq!(
             place(&hit("2024/X/Angebot.pdf", None, "")),
             "2024/X/Angebot.pdf"
+        );
+        assert_eq!(
+            doc_note("2019/Donhauser/Godelmann_Auftragsbestätigung.PDF"),
+            Some("Lieferantenbeleg: Einkaufspreise")
+        );
+        assert!(
+            doc_note("2021/LRA/Preiserhöhungen 2021/Löhne 2019 bis 2023.pdf")
+                .is_some_and(|n| n.starts_with("Lohnunterlage"))
+        );
+        assert_eq!(doc_note("2023/Stundenlohnarbeiten/Angebot.pdf"), None);
+    }
+
+    #[test]
+    fn markdown_is_removed() {
+        assert_eq!(
+            strip_markdown("## Ergebnis\n- **Nueva** 78,20 € [1]\n  # 2"),
+            "Ergebnis\n- Nueva 78,20 € [1]\n2"
         );
     }
 
