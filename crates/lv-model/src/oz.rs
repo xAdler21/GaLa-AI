@@ -2,14 +2,18 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-/// GAEB erlaubt bis zu vier Titelebenen plus Position und Index.
-const MAX_DEPTH: usize = 6;
+/// GAEB erlaubt Los, bis zu vier Titelebenen, Position und Index.
+const MAX_DEPTH: usize = 7;
 
-/// Ordnungszahl eines Titels oder einer Position, z. B. `01.02.0030`.
+/// Höchstlänge eines Teils (8 Ziffern plus Index-Buchstabe).
+const MAX_PART_LEN: usize = 9;
+
+/// Ordnungszahl eines Titels oder einer Position, z. B. `01.02.0030` oder `A.01.0010`.
 ///
-/// Führende Nullen bleiben erhalten (sie sind Teil der OZ-Maske), verglichen wird numerisch.
-/// Achtung: Auch ein Datum wie `12.03.2024` ist syntaktisch eine gültige OZ – ob ein Token
-/// wirklich eine OZ ist, entscheidet der Parser anhand von Spalte und Maske.
+/// Führende Nullen bleiben erhalten (sie sind Teil der OZ-Maske). Verglichen wird je Teil
+/// „natürlich“: Ziffernfolgen numerisch, Buchstaben ohne Groß-/Kleinschreibung.
+/// Achtung: Auch ein Datum wie `12.03.2024` oder ein Wort wie `Pos` ist syntaktisch eine gültige
+/// OZ – ob ein Token wirklich eine OZ ist, entscheidet der Parser anhand von Spalte und Maske.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Oz {
@@ -17,8 +21,8 @@ pub struct Oz {
 }
 
 impl Oz {
-    /// Akzeptiert `01.02.0030`, `1.2.30` und `01.02.0030.`; jeder Teil besteht aus Ziffern,
-    /// optional gefolgt von einem Index-Buchstaben.
+    /// Akzeptiert `01.02.0030`, `1.2.30`, `01.02.0030.` und alphanumerische Teile wie
+    /// `A.01.0010` oder `0010AB` (GAEB erlaubt nicht-numerische Gliederungsstufen).
     pub fn parse(raw: &str) -> Option<Oz> {
         let trimmed = raw.trim().trim_end_matches('.');
         if trimmed.is_empty() {
@@ -59,24 +63,49 @@ impl Oz {
 }
 
 fn is_valid_part(part: &str) -> bool {
-    let digits = part.chars().take_while(char::is_ascii_digit).count();
-    let rest = &part[digits..];
-    digits > 0
-        && digits <= 8
-        && rest.chars().count() <= 1
-        && rest.chars().all(|c| c.is_ascii_alphabetic())
+    (1..=MAX_PART_LEN).contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Natürlicher Vergleich: Ziffernfolgen numerisch (`9` < `010`), Buchstabenfolgen ohne
+/// Groß-/Kleinschreibung, Ziffern vor Buchstaben (`30` < `30A` < `A`).
 fn cmp_part(a: &str, b: &str) -> Ordering {
-    let split = |s: &str| {
-        let digits = s.chars().take_while(char::is_ascii_digit).count();
-        // Gültige Teile haben höchstens 8 Ziffern, passt sicher in u64.
-        (
-            s[..digits].parse::<u64>().unwrap_or(0),
-            s[digits..].to_ascii_uppercase(),
-        )
-    };
-    split(a).cmp(&split(b))
+    let (mut a, mut b) = (a, b);
+    loop {
+        match (run(a), run(b)) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some((ra, rest_a)), Some((rb, rest_b))) => {
+                let (da, db) = (
+                    ra.as_bytes()[0].is_ascii_digit(),
+                    rb.as_bytes()[0].is_ascii_digit(),
+                );
+                let ord = match (da, db) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (true, true) => {
+                        let (na, nb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
+                        na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+                    }
+                    (false, false) => ra.to_ascii_uppercase().cmp(&rb.to_ascii_uppercase()),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                (a, b) = (rest_a, rest_b);
+            }
+        }
+    }
+}
+
+/// Erste Folge gleichartiger Zeichen (nur Ziffern oder nur Buchstaben) und der Rest.
+fn run(s: &str) -> Option<(&str, &str)> {
+    let digit = s.as_bytes().first()?.is_ascii_digit();
+    let end = s
+        .bytes()
+        .position(|c| c.is_ascii_digit() != digit)
+        .unwrap_or(s.len());
+    Some(s.split_at(end))
 }
 
 impl Ord for Oz {
@@ -153,14 +182,39 @@ mod tests {
         assert_eq!(oz("1.2.30A").parts(), ["1", "2", "30A"]);
         for bad in [
             "",
-            "Pos",
             "01..30",
-            "01.02.003X5",
-            "1.2.3.4.5.6.7",
+            "01.A-1",
+            "01. 2",
+            "01.Ä",
+            "1.2.3.4.5.6.7.8",
             "01.02.12345678901",
         ] {
             assert_eq!(Oz::parse(bad), None, "{bad}");
         }
+    }
+
+    /// GAEB erlaubt nicht-numerische Stufen (`<Num>No</Num>`), mehrstellige Indizes und
+    /// Los + 4 Titelebenen + Position + Index.
+    #[test]
+    fn parses_alphanumeric_and_deep_oz() {
+        assert_eq!(oz("A.01.0010").to_string(), "A.01.0010");
+        assert_eq!(oz("01.01.0010AB").parts(), ["01", "01", "0010AB"]);
+        assert_eq!(oz("01.01.0010.12").depth(), 4);
+        assert_eq!(oz("1.01.02.03.04.0010.1").depth(), 7);
+        assert_eq!(oz("01.02.003X5").to_string(), "01.02.003X5");
+    }
+
+    #[test]
+    fn orders_alphanumeric_parts_naturally() {
+        assert!(oz("A.0010") < oz("B.0010"));
+        assert!(oz("01.0010") < oz("A.0010"));
+        assert!(oz("01.0030A") < oz("01.0030B"));
+        assert!(oz("01.0030B") < oz("01.0040"));
+        assert!(oz("1A2") < oz("1A10"));
+        assert_eq!(cmp_part("a", "A"), Ordering::Equal);
+        assert!(oz("a").is_ancestor_of(&oz("A.0010")));
+        assert_ne!(oz("a.0010"), oz("A.0010"));
+        assert_ne!(oz("a.0010").cmp(&oz("A.0010")), Ordering::Equal);
     }
 
     #[test]
@@ -200,6 +254,6 @@ mod tests {
         assert_eq!(json, "\"01.02.0030\"");
         let back: Oz = serde_json::from_str(&json).unwrap();
         assert_eq!(back, oz("01.02.0030"));
-        assert!(serde_json::from_str::<Oz>("\"Pos\"").is_err());
+        assert!(serde_json::from_str::<Oz>("\"Pos 1\"").is_err());
     }
 }

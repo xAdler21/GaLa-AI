@@ -61,7 +61,12 @@ pub(crate) fn decode_d90(bytes: &[u8]) -> String {
     let count = |set: &[u8]| bytes.iter().filter(|b| set.contains(b)).count();
     // Umlaute und ²: in CP850 ä ö Ä Ö Ü ü ß ², in Windows-1252 ä ö Ä Ö Ü ß ² ³.
     let cp850 = count(&[0x84, 0x94, 0x8E, 0x99, 0x9A, 0x81, 0xE1, 0xFD]);
-    let cp1252 = count(&[0xE4, 0xF6, 0xC4, 0xD6, 0xDC, 0xDF, 0xB2, 0xB3]);
+    // 0xFC ist in Windows-1252 ü, in CP850 aber ³ (`m³`); als ü zählt es nur vor einem Buchstaben.
+    let u_1252 = bytes
+        .windows(2)
+        .filter(|w| w[0] == 0xFC && w[1].is_ascii_alphabetic())
+        .count();
+    let cp1252 = count(&[0xE4, 0xF6, 0xC4, 0xD6, 0xDC, 0xDF, 0xB2, 0xB3]) + u_1252;
     if cp1252 > cp850 {
         return encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned();
     }
@@ -249,6 +254,8 @@ struct Builder {
     hard_cut: bool,
     /// Folgende `12`-Sätze gehören noch zur Bezeichnung des zuletzt geöffneten Bereichs.
     title_label_open: bool,
+    /// Positionen nur aus einem Preissatz `23` (D84 ohne Texte): ohne Menge und Einheit.
+    price_only: usize,
 }
 
 impl Builder {
@@ -402,6 +409,7 @@ impl Builder {
             if pos.oz.raw.as_deref() == Some(field.trim()));
         if !matches {
             self.flush();
+            self.price_only += 1;
             let oz = self.mask.oz(&field);
             let mut pos = Position::new(oz.clone().unwrap_or_else(|| Oz::parse("0").unwrap()), "");
             pos.oz = Field::parsed(oz, field.trim());
@@ -496,6 +504,7 @@ pub(crate) fn read_d90(bytes: &[u8]) -> Result<GaebImport, GaebError> {
         groups: HashMap::new(),
         hard_cut,
         title_label_open: false,
+        price_only: 0,
     };
     let mut name_lv = String::new();
     let mut name_prj = String::new();
@@ -573,6 +582,13 @@ pub(crate) fn read_d90(bytes: &[u8]) -> Result<GaebImport, GaebError> {
     while !b.stack.is_empty() {
         b.close_title();
     }
+    if b.price_only > 0 {
+        warnings.push(format!(
+            "{} Positionen nur mit Preissatz 23 (ohne Menge und Texte): GP aus der Datei \
+             übernommen, Menge × EP nicht prüfbar",
+            b.price_only
+        ));
+    }
     for kind in unknown {
         warnings.push(format!("Satzart {kind} wird ignoriert"));
     }
@@ -615,6 +631,13 @@ mod tests {
     }
 
     #[test]
+    fn detects_windows_1252_with_only_u_umlaut() {
+        assert_eq!(decode_d90(b"10 St\xFCck"), "10 Stück");
+        // CP850 ohne Umlaute, nur m³: bleibt CP850.
+        assert_eq!(decode_d90(b"10 m\xFC Boden"), "10 m³ Boden");
+    }
+
+    #[test]
     fn mask_and_oz() {
         let m = Mask::parse("1122PPPPI").unwrap();
         assert_eq!(m.oz_mask(), OzMask(vec![2, 2, 4]));
@@ -649,5 +672,49 @@ mod tests {
         assert_eq!(read_d90(&file).unwrap().lv.name, "Landschaftsbauarbeiten");
         let file = d90(&[head, lv, "02Kita Sonnenschein", "99"]);
         assert_eq!(read_d90(&file).unwrap().lv.name, "Kita Sonnenschein");
+    }
+
+    const HEAD_83: &str =
+        "00        83                                                  1122PPPPI90";
+
+    #[test]
+    fn short_text_spans_several_lines() {
+        // Zweite Zeile endet vor Sp. 72: Trenner; erste reicht bis Sp. 74: mitten im Wort umbrochen.
+        let full = format!("25{}Pfla", "x".repeat(68));
+        let file = d90(&[
+            HEAD_83,
+            "2101010010 NNN         00000010000m2  ",
+            "25Betonsteinpflaster liefern",
+            "25und verlegen",
+            "2101010020 NNN         00000010000m2  ",
+            &full,
+            "25ster",
+            "99",
+        ]);
+        let lv = read_d90(&file).unwrap().lv;
+        let texts: Vec<&str> = lv
+            .positions()
+            .map(|p| p.kurztext.value.as_deref().unwrap())
+            .collect();
+        assert_eq!(texts[0], "Betonsteinpflaster liefern und verlegen");
+        assert_eq!(texts[1], format!("{}Pflaster", "x".repeat(68)));
+    }
+
+    #[test]
+    fn warns_about_price_only_positions() {
+        let file = d90(&[
+            "00        84                                                  1122PPPPI90",
+            "2301010010  00000012345 000000030863",
+            "99",
+        ]);
+        let import = read_d90(&file).unwrap();
+        let p = import.lv.positions().next().unwrap();
+        assert_eq!(p.menge.value, None);
+        assert_eq!(p.gp.value, Some(Decimal::new(30863, 2)));
+        assert!(
+            import.warnings.iter().any(|w| w.contains("ohne Menge")),
+            "{:?}",
+            import.warnings
+        );
     }
 }

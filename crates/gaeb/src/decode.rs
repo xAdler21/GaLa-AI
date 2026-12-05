@@ -6,7 +6,9 @@ use crate::GaebError;
 ///
 /// Ältere AVA-Programme schreiben oft ISO-8859-1, deklarieren aber UTF-8. Ist eine als UTF-8
 /// deklarierte Datei kein gültiges UTF-8, wird daher Windows-1252 (Obermenge von ISO-8859-1)
-/// angenommen statt Umlaute durch Ersatzzeichen zu ersetzen.
+/// angenommen statt Umlaute durch Ersatzzeichen zu ersetzen. Umgekehrt gewinnt UTF-8, wenn
+/// eine Ein-Byte-Kodierung (ISO-8859-1 …) deklariert ist, die Bytes aber gültiges UTF-8 mit
+/// Mehrbyte-Zeichen sind (echtes Latin-1 ergibt so gut wie nie gültiges UTF-8).
 pub fn decode(bytes: &[u8]) -> Result<String, GaebError> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
         let (text, _) = encoding.decode_without_bom_handling(&bytes[bom_len..]);
@@ -17,6 +19,12 @@ pub fn decode(bytes: &[u8]) -> Result<String, GaebError> {
             .ok_or_else(|| GaebError::Encoding(label.to_string()))?,
         None => UTF_8,
     };
+    if encoding.is_single_byte()
+        && bytes.iter().any(|&b| b >= 0x80)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return Ok(text.to_string());
+    }
     let (text, _, had_errors) = encoding.decode(bytes);
     if had_errors && encoding == UTF_8 {
         return Ok(WINDOWS_1252.decode(bytes).0.into_owned());
@@ -57,6 +65,11 @@ mod tests {
         let xml = LATIN1_DECL.replace("ISO-8859-1", "UTF-8");
         let (bytes, _, _) = WINDOWS_1252.encode(&xml);
         assert_eq!(decode(&bytes).unwrap(), xml);
+    }
+
+    #[test]
+    fn prefers_utf8_when_latin1_is_declared_but_utf8_is_written() {
+        assert_eq!(decode(LATIN1_DECL.as_bytes()).unwrap(), LATIN1_DECL);
     }
 
     #[test]

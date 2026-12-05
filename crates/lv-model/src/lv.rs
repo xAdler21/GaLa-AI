@@ -109,9 +109,11 @@ impl Position {
         }
     }
 
-    /// Menge × EP, kaufmännisch auf Cent gerundet.
+    /// Menge × EP, kaufmännisch auf Cent gerundet. Gerechnet wird mit dem EP, wie er in der
+    /// Abgabe steht (kaufmännisch auf 3 Nachkommastellen).
     pub fn computed_gp(&self) -> Option<Decimal> {
         let (menge, ep) = (self.menge.value?, self.ep.value?);
+        let ep = ep.round_dp_with_strategy(3, RoundingStrategy::MidpointAwayFromZero);
         Some((menge * ep).round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero))
     }
 
@@ -148,11 +150,18 @@ impl Lv {
     }
 
     /// Angebotssumme netto: GP (ersatzweise Menge × EP) aller Positionen, die in die Summe
-    /// eingehen. Positionen ohne Preis zählen mit 0.
+    /// eingehen. Ohne Menge (Pauschale) ist der GP der EP, auf Cent gerundet (wie X84, D84
+    /// und xlsx). Positionen ohne Preis zählen mit 0.
     pub fn total(&self) -> Decimal {
         self.positions()
             .filter(|p| p.art.counts_towards_total())
-            .filter_map(|p| p.gp.value.or_else(|| p.computed_gp()))
+            .filter_map(|p| {
+                p.gp.value.or_else(|| p.computed_gp()).or_else(|| {
+                    p.ep.value.map(|ep| {
+                        ep.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+                    })
+                })
+            })
             .sum()
     }
 
@@ -275,6 +284,32 @@ mod tests {
     fn total_excludes_bedarf_and_rounds_per_position() {
         // 120 × 45,50 = 5460,00; 3 × 12,345 = 37,035 → 37,04; Bedarf zählt nicht.
         assert_eq!(sample().total(), dec!(5497.04));
+    }
+
+    #[test]
+    fn total_counts_pauschale_without_gp_as_ep() {
+        // Importierte Pauschale: EP 500,005 ohne Menge und ohne GP → 500,01 wie im D84.
+        let mut lv = sample();
+        let mut p = Position::new(oz("01.0040"), "Baustelleneinrichtung");
+        p.ep = Field::certain(dec!(500.005));
+        lv.nodes.push(Node::Position(Box::new(p)));
+        assert_eq!(lv.total(), dec!(5997.05));
+    }
+
+    #[test]
+    fn computed_gp_rounds_half_cents_up_and_uses_rounded_ep() {
+        let gp = |menge, ep| {
+            let mut p = Position::new(oz("01.0010"), "x");
+            p.menge = Field::certain(menge);
+            p.ep = Field::certain(ep);
+            p.computed_gp().unwrap()
+        };
+        assert_eq!(gp(dec!(25), dec!(12.345)), dec!(308.63));
+        assert_eq!(gp(dec!(1), dec!(0.125)), dec!(0.13));
+        // EP 1,00049 steht als 1,000 in der Abgabe: 100 × 1,000 (nicht 100,049 → 100,05).
+        assert_eq!(gp(dec!(100), dec!(1.00049)), dec!(100.00));
+        // EP 1,0005 → 1,001 (kaufmännisch, nicht 1,000 wie beim Banker's Rounding).
+        assert_eq!(gp(dec!(1000), dec!(1.0005)), dec!(1001.00));
     }
 
     #[test]

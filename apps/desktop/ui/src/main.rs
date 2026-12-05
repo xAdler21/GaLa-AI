@@ -1,7 +1,10 @@
 //! GaLa-AI Desktop-Oberflaeche (Leptos CSR). Haengt die App ein und waehlt die Ansicht je nach Zustand.
 
-mod chat;
-mod offers;
+mod api;
+mod components;
+mod fmt;
+mod pages;
+mod palette;
 mod screens;
 mod shell;
 mod state;

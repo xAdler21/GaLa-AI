@@ -47,7 +47,7 @@ struct Args {
     /// Wurzel des Netzlaufwerks.
     #[arg(long, env = "GALA_ARCHIV_ROOT", default_value = "/mnt/archiv")]
     archiv_root: PathBuf,
-    /// Datei-Store (derzeit nur für Logs/Zukunft; der Worker schreibt dort noch nichts).
+    /// Datei-Store. Die Rolle vision legt dort den Modell-Cache ab (`GALA_EMBED_CACHE_DIR`).
     #[arg(long, env = "GALA_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Name dieses Workers in `index_task.worker`. Standard: Hostname.
@@ -149,6 +149,21 @@ fn load_pdf_actor(dir: Option<PathBuf>) -> anyhow::Result<Arc<Actor<PdfEngine>>>
     Ok(Arc::new(actor))
 }
 
+/// Markierung im Datei-Store, die nur auf dem echten Share liegt (legt
+/// `deploy/coordinator/install.sh` bzw. `update.sh` an). Fehlt sie, ist auf gala-ocr der
+/// NFS-Mount nicht da und alles landete auf der lokalen Platte.
+const DATA_SHARE_MARKER: &str = ".gala-share";
+
+fn check_data_share(dir: &Path) -> anyhow::Result<()> {
+    if !dir.join(DATA_SHARE_MARKER).is_file() {
+        bail!(
+            "Datei-Store {} ist nicht eingebunden ({DATA_SHARE_MARKER} fehlt): NFS-Mount von gala-coordinator prüfen (mount /srv/gala/data auf dem Host)",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn check_archive_root(root: &Path) -> anyhow::Result<()> {
     if !root.is_dir() {
         bail!(
@@ -184,15 +199,18 @@ async fn main() -> anyhow::Result<()> {
     // Ohne eingebundenes NAS würde jede OCR-Aufgabe scheitern und nach drei Versuchen
     // endgültig als fehlgeschlagen gelten. Lieber nicht starten: Docker versucht es erneut,
     // und dank rslave-Einbindung sieht der nächste Start das NAS, sobald es da ist.
-    if args.role == Role::Vision
-        && std::fs::read_dir(&args.archiv_root)
-            .map(|mut d| d.next().is_none())
-            .unwrap_or(true)
-    {
+    if args.role == Role::Vision && !queue::archive_mounted(&args.archiv_root) {
         bail!(
             "Archiv-Wurzel {} ist leer: Netzlaufwerk nicht eingebunden (mount /mnt/archiv auf dem Host)",
             args.archiv_root.display()
         );
+    }
+    // Ebenso der Datei-Store (NFS): sonst lädt der Worker das Embedding-Modell auf die lokale
+    // Platte, und den später eingebundenen Share sähe er nicht.
+    if args.role == Role::Vision
+        && let Some(dir) = &args.data_dir
+    {
+        check_data_share(dir)?;
     }
 
     let name = args
@@ -230,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
         pool: pool.clone(),
         name,
         queue: QueueConfig::default(),
+        archive_root: args.archiv_root.clone(),
     });
     let pdf = load_pdf_actor(args.pdfium_dir.clone())?;
 
@@ -273,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
                             preset: args.ocr_preset,
                             ocr_model_dir: args.ocr_model_dir,
                             embed_cache_dir: args.embed_cache_dir,
+                            worker: ctx.name.clone(),
                         },
                     )
                     .await?,
@@ -305,6 +325,14 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_share_needs_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_data_share(dir.path()).is_err());
+        std::fs::write(dir.path().join(DATA_SHARE_MARKER), b"").unwrap();
+        assert!(check_data_share(dir.path()).is_ok());
+    }
 
     #[test]
     fn durations() {

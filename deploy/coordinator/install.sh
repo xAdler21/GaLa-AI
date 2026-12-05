@@ -33,6 +33,8 @@ ensure_user_gala
 install -d -m 0755 "$GALA_ETC" "$GALA_LIB" /var/log/gala
 mkdir -p /mnt/archiv # Einhängepunkt: install -d scheitert, wenn das NAS (ro) schon eingebunden ist
 install -d -m 0750 -o gala -g gala /srv/gala/data
+# Markierung des Datei-Stores: worker-vision auf gala-ocr startet nur, wenn er sie über NFS sieht.
+touch /srv/gala/data/.gala-share
 install -d -m 0755 -o gala -g gala /var/lib/gala /var/lib/gala/state
 install -d -m 0755 /var/lib/gala/caddy
 install -d -m 0750 /srv/gala/backup

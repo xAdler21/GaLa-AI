@@ -10,30 +10,29 @@
 # Installiert nach /usr/local/lib/gala/docker-firewall.sh und von
 # gala-docker-firewall.service nach jedem (Neu-)Start von Docker ausgeführt.
 # Rolle steht in /etc/gala/role, IPs in /etc/gala/hosts.env.
+#
+# Die Kette wird per iptables-restore --noflush in einem Schritt ersetzt: keine Lücke ohne
+# Regeln, und fremde Regeln (Docker, ufw) bleiben stehen.
+#   docker-firewall.sh --print   Regeln nur ausgeben, nichts ändern
 set -euo pipefail
 
-ROLE=$(cat /etc/gala/role)
+ETC=${GALA_ETC:-/etc/gala}
+ROLE=$(cat "$ETC/role")
 set -a
 # shellcheck source=/dev/null
-. /etc/gala/hosts.env
+. "$ETC/hosts.env"
 set +a
 
 CHAIN=GALA-FW
+rules=("*filter" ":$CHAIN - [0:0]")
+add() { rules+=("-A $CHAIN $*"); }
 
-iptables -nL DOCKER-USER >/dev/null 2>&1 \
-  || { echo "DOCKER-USER-Kette fehlt (läuft Docker?)" >&2; exit 1; }
-
-if iptables -nL "$CHAIN" >/dev/null 2>&1; then
-  iptables -F "$CHAIN"
-else
-  iptables -N "$CHAIN"
-fi
-
-# Bereits aufgebaute Verbindungen und Verkehr aus Container-/Loopback-Netzen
-# nicht anfassen.
-iptables -A "$CHAIN" -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
-iptables -A "$CHAIN" -s 127.0.0.0/8 -j RETURN
-iptables -A "$CHAIN" -s 172.16.0.0/12 -j RETURN
+# Bereits aufgebaute Verbindungen und Verkehr aus Loopback und Containern (Standard-Bridge
+# docker0 und die Bridges der compose-Netze br-*) nicht anfassen.
+add -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+add -s 127.0.0.0/8 -j RETURN
+add -i docker0 -j RETURN
+add -i br-+ -j RETURN
 
 # protect <port> <quelle>...: nur die genannten Quellen dürfen auf den
 # (vor der DNAT-Umsetzung) angesprochenen Port, alle anderen werden verworfen.
@@ -43,9 +42,9 @@ protect() {
   for src in "$@"; do
     # VMs, die es noch nicht gibt ("none"), bekommen keine Freigabe.
     [ "$src" != none ] || continue
-    iptables -A "$CHAIN" -p tcp -m conntrack --ctorigdstport "$port" --ctdir ORIGINAL -s "$src" -j RETURN
+    add -p tcp -m conntrack --ctorigdstport "$port" --ctdir ORIGINAL -s "$src" -j RETURN
   done
-  iptables -A "$CHAIN" -p tcp -m conntrack --ctorigdstport "$port" --ctdir ORIGINAL -j DROP
+  add -p tcp -m conntrack --ctorigdstport "$port" --ctdir ORIGINAL -j DROP
 }
 
 case "$ROLE" in
@@ -68,6 +67,17 @@ case "$ROLE" in
     exit 1
     ;;
 esac
+
+rules+=("COMMIT")
+
+if [ "${1:-}" = --print ]; then
+  printf '%s\n' "${rules[@]}"
+  exit 0
+fi
+
+iptables -nL DOCKER-USER >/dev/null 2>&1 \
+  || { echo "DOCKER-USER-Kette fehlt (läuft Docker?)" >&2; exit 1; }
+printf '%s\n' "${rules[@]}" | iptables-restore --noflush
 
 # Kette (einmalig) an den Anfang von DOCKER-USER hängen
 iptables -C DOCKER-USER -j "$CHAIN" 2>/dev/null || iptables -I DOCKER-USER 1 -j "$CHAIN"

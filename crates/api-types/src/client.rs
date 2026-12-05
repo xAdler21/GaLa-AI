@@ -5,8 +5,8 @@
 //! Im Wartungsmodus antworten alle Routen außer `health` und `auth/*` mit 503 und
 //! `ApiError { code: "maintenance", .. }`.
 
-use chrono::{DateTime, Utc};
-use lv_model::{Decimal, Lv, Oz};
+use chrono::{DateTime, NaiveDate, Utc};
+use lv_model::{Decimal, Lv, Oz, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -128,6 +128,24 @@ pub struct LvSummary {
     pub created_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    // Angebotsdaten (ältere Server liefern sie nicht).
+    #[serde(default)]
+    pub status: LvStatus,
+    /// Angebotsnummer A-JJJJ-NNNN, vergeben beim Abgeben oder Drucken.
+    #[serde(default)]
+    pub offer_nr: Option<String>,
+    #[serde(default)]
+    pub project: Option<ProjectRef>,
+    /// Abgabetermin der Ausschreibung.
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub submitted_at: Option<DateTime<Utc>>,
+    /// Nachlass in Prozent auf die Netto-Summe.
+    #[serde(default)]
+    pub discount_pct: Decimal,
+    #[serde(default)]
+    pub notes: String,
 }
 
 /// `POST /api/v1/lvs` – LV-Datei importieren (GAEB X8x/D8x).
@@ -136,6 +154,9 @@ pub struct LvImportRequest {
     pub file_name: String,
     /// Dateiinhalt, Base64 (Standard-Alphabet mit Padding).
     pub data_base64: String,
+    /// Gleich einem Projekt zuordnen.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
 }
 
 /// `GET /api/v1/lvs/{id}`, auch Antwort auf Import und Speichern.
@@ -249,6 +270,375 @@ pub struct LvExport {
     pub missing_prices: Vec<String>,
 }
 
+/// Feste Werteliste, als Text gespeichert und übertragen (`as_str`), mit deutscher Anzeige
+/// (`label`).
+macro_rules! string_enum {
+    ($(#[$meta:meta])* $name:ident {
+        $($(#[$vmeta:meta])* $variant:ident = $s:literal / $label:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$vmeta])* #[serde(rename = $s)] $variant),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $s),+ }
+            }
+
+            pub fn label(self) -> &'static str {
+                match self { $($name::$variant => $label),+ }
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some($name::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Stand eines Angebots.
+    LvStatus {
+        #[default]
+        Entwurf = "entwurf" / "Entwurf",
+        Abgegeben = "abgegeben" / "Abgegeben",
+        Beauftragt = "beauftragt" / "Beauftragt",
+        Verloren = "verloren" / "Verloren",
+        Zurueckgezogen = "zurueckgezogen" / "Zurückgezogen",
+    }
+}
+
+impl LvStatus {
+    /// Noch offen (zählt in „offene Angebote“).
+    pub fn is_open(self) -> bool {
+        matches!(self, LvStatus::Entwurf | LvStatus::Abgegeben)
+    }
+}
+
+string_enum! {
+    /// Stand eines Projekts (Bauvorhaben).
+    ProjectStatus {
+        #[default]
+        Anfrage = "anfrage" / "Anfrage",
+        Angebot = "angebot" / "Angebot",
+        Auftrag = "auftrag" / "Auftrag",
+        Ausfuehrung = "ausfuehrung" / "In Ausführung",
+        Abgerechnet = "abgerechnet" / "Abgerechnet",
+        Abgeschlossen = "abgeschlossen" / "Abgeschlossen",
+        Verloren = "verloren" / "Verloren",
+    }
+}
+
+string_enum! {
+    CustomerKind {
+        #[default]
+        Privat = "privat" / "Privat",
+        Gewerblich = "gewerblich" / "Gewerblich",
+        Oeffentlich = "oeffentlich" / "Öffentlich",
+    }
+}
+
+/// Projekt eines Angebots, für Listen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub id: Uuid,
+    pub nr: String,
+    pub name: String,
+    pub customer_name: Option<String>,
+}
+
+/// `PUT /api/v1/lvs/{id}/meta` – Angebotsdaten ohne die Preise. Ändert die `revision` nicht.
+/// Wechselt der Status auf „abgegeben“, vergibt der Server die Angebotsnummer und setzt das
+/// Abgabedatum; ein verknüpftes Projekt rückt dabei von „Anfrage“ auf „Angebot“, bei
+/// „beauftragt“ auf „Auftrag“.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LvMetaUpdate {
+    pub name: String,
+    pub project_id: Option<Uuid>,
+    pub status: LvStatus,
+    pub due_at: Option<DateTime<Utc>>,
+    /// Nachlass auf die Netto-Summe in Prozent, 0 bis unter 100.
+    pub discount_pct: Decimal,
+    #[serde(default)]
+    pub notes: String,
+    /// Angebotsnummer jetzt vergeben, falls noch keine da ist (z. B. vor dem Drucken).
+    #[serde(default)]
+    pub assign_offer_nr: bool,
+}
+
+/// `POST /api/v1/lvs/{id}/duplicate` – Kopie als neuer Entwurf ohne Angebotsnummer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LvDuplicateRequest {
+    /// Leer: „<Name> (Kopie)“.
+    pub name: Option<String>,
+    /// Ohne Preise: alle Einheitspreise leer (z. B. für eine neue Ausschreibung).
+    pub without_prices: bool,
+}
+
+/// Netto, Nachlass, Umsatzsteuer und Brutto eines Angebots (kaufmännisch auf Cent gerundet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferTotals {
+    pub net: Decimal,
+    pub discount: Decimal,
+    pub net_after_discount: Decimal,
+    pub vat: Decimal,
+    pub gross: Decimal,
+}
+
+/// Rechnet die Angebotssumme: Nachlass auf Netto, Umsatzsteuer auf den Rest.
+pub fn offer_totals(net: Decimal, discount_pct: Decimal, vat_pct: Decimal) -> OfferTotals {
+    let cents = |d: Decimal| d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    let hundred = Decimal::ONE_HUNDRED;
+    let net = cents(net);
+    let discount = cents(net * discount_pct / hundred);
+    let net_after_discount = net - discount;
+    let vat = cents(net_after_discount * vat_pct / hundred);
+    OfferTotals {
+        net,
+        discount,
+        net_after_discount,
+        vat,
+        gross: net_after_discount + vat,
+    }
+}
+
+/// Kunde (Auftraggeber).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Customer {
+    pub id: Uuid,
+    /// Kundennummer, fortlaufend ab 10001.
+    pub nr: i32,
+    pub kind: CustomerKind,
+    /// Firma oder „Nachname, Vorname“.
+    pub name: String,
+    /// Ansprechpartner.
+    pub contact: String,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub phone: String,
+    pub mobile: String,
+    pub email: String,
+    pub notes: String,
+    pub archived: bool,
+    pub project_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /api/v1/customers`, `PUT /api/v1/customers/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CustomerInput {
+    pub kind: CustomerKind,
+    pub name: String,
+    pub contact: String,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub phone: String,
+    pub mobile: String,
+    pub email: String,
+    pub notes: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerRef {
+    pub id: Uuid,
+    pub nr: i32,
+    pub name: String,
+}
+
+/// `GET /api/v1/customers/{id}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomerDetail {
+    pub customer: Customer,
+    pub projects: Vec<Project>,
+    pub reminders: Vec<Reminder>,
+}
+
+/// Projekt (Bauvorhaben) mit Baustellenanschrift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Uuid,
+    /// Projektnummer P-JJJJ-NNNN.
+    pub nr: String,
+    pub name: String,
+    pub customer: Option<CustomerRef>,
+    pub status: ProjectStatus,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub start_date: Option<NaiveDate>,
+    pub end_date: Option<NaiveDate>,
+    pub notes: String,
+    pub archived: bool,
+    pub offer_count: u32,
+    /// Summe der Angebote (netto nach Nachlass) ohne verlorene und zurückgezogene.
+    pub offer_total: Decimal,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /api/v1/projects`, `PUT /api/v1/projects/{id}`. Die Nummer vergibt der Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectInput {
+    pub name: String,
+    pub customer_id: Option<Uuid>,
+    pub status: ProjectStatus,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub start_date: Option<NaiveDate>,
+    pub end_date: Option<NaiveDate>,
+    pub notes: String,
+    pub archived: bool,
+}
+
+/// `GET /api/v1/projects/{id}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectDetail {
+    pub project: Project,
+    pub offers: Vec<LvSummary>,
+    pub reminders: Vec<Reminder>,
+}
+
+/// Wiedervorlage: Aufgabe mit Datum, optional an Kunde, Projekt oder Angebot gebunden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    pub id: Uuid,
+    pub title: String,
+    pub due_date: NaiveDate,
+    pub done_at: Option<DateTime<Utc>>,
+    pub customer_id: Option<Uuid>,
+    pub customer_name: Option<String>,
+    pub project_id: Option<Uuid>,
+    /// „P-2026-0001 Name“.
+    pub project_label: Option<String>,
+    pub lv_id: Option<Uuid>,
+    pub lv_name: Option<String>,
+    pub assigned_to: Option<Uuid>,
+    pub assigned_name: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `POST /api/v1/reminders`, `PUT /api/v1/reminders/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ReminderInput {
+    pub title: String,
+    pub due_date: NaiveDate,
+    pub customer_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub lv_id: Option<Uuid>,
+    pub assigned_to: Option<Uuid>,
+    pub done: bool,
+}
+
+/// `GET /api/v1/dashboard` – Startseite der App.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dashboard {
+    /// Angebote im Entwurf (Anzahl, Summe netto nach Nachlass).
+    pub draft_count: u32,
+    pub draft_total: Decimal,
+    /// Abgegeben, noch ohne Entscheidung.
+    pub submitted_count: u32,
+    pub submitted_total: Decimal,
+    /// Beauftragt bzw. verloren in den letzten 12 Monaten.
+    pub won_count: u32,
+    pub won_total: Decimal,
+    pub lost_count: u32,
+    /// Projekte im Auftrag oder in Ausführung.
+    pub active_projects: u32,
+    /// Entwürfe mit Abgabetermin in den nächsten 14 Tagen oder überfällig, nächster zuerst.
+    pub due_soon: Vec<LvSummary>,
+    /// Offene Wiedervorlagen bis in 7 Tagen, älteste zuerst.
+    pub reminders: Vec<Reminder>,
+    /// Zuletzt bearbeitete Angebote.
+    pub recent: Vec<LvSummary>,
+}
+
+/// `GET /api/v1/users` – aktive Nutzer, z. B. zum Zuweisen von Wiedervorlagen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBrief {
+    pub id: Uuid,
+    pub username: String,
+    pub role: Role,
+}
+
+/// `GET /api/v1/company`, `PUT /api/v1/company` (nur Admin) – Firmendaten für Angebotsdruck
+/// und Abgabe. Fehlende Felder haben Standardwerte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Company {
+    pub name: String,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub phone: String,
+    pub email: String,
+    pub web: String,
+    pub ust_id: String,
+    pub tax_nr: String,
+    pub bank: String,
+    pub iban: String,
+    pub bic: String,
+    /// Umsatzsteuer in Prozent.
+    pub vat_pct: Decimal,
+    /// Bindefrist des Angebots in Tagen.
+    pub offer_validity_days: u32,
+    pub payment_terms: String,
+    /// Einleitungstext des Angebotsschreibens.
+    pub offer_intro: String,
+    /// Schlusstext (Gruß, Hinweise).
+    pub offer_closing: String,
+}
+
+impl Default for Company {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            street: String::new(),
+            zip: String::new(),
+            city: String::new(),
+            phone: String::new(),
+            email: String::new(),
+            web: String::new(),
+            ust_id: String::new(),
+            tax_nr: String::new(),
+            bank: String::new(),
+            iban: String::new(),
+            bic: String::new(),
+            vat_pct: Decimal::from(19),
+            offer_validity_days: 30,
+            payment_terms: "Zahlbar innerhalb von 14 Tagen nach Rechnungsstellung ohne Abzug."
+                .into(),
+            offer_intro: "vielen Dank für Ihre Anfrage. Gerne bieten wir Ihnen die folgenden \
+                          Leistungen an:"
+                .into(),
+            offer_closing: "Wir würden uns freuen, den Auftrag für Sie ausführen zu dürfen. \
+                            Für Rückfragen stehen wir Ihnen gerne zur Verfügung."
+                .into(),
+        }
+    }
+}
+
+/// `GET /api/v1/prices/search?q=` – Preisauskunft: eigene Preise und Einkaufspreise zu einem
+/// Suchtext.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PriceSearch {
+    pub refs: Vec<PriceRef>,
+    pub ek: Vec<EkRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     /// Maschinenlesbar, z. B. `unauthorized`, `maintenance`, `not_found`, `not_implemented`,
@@ -267,6 +657,64 @@ mod tests {
             serde_json::to_string(&Role::Kalkulator).unwrap(),
             "\"kalkulator\""
         );
+    }
+
+    #[test]
+    fn status_strings_roundtrip() {
+        for s in LvStatus::ALL {
+            assert_eq!(LvStatus::parse(s.as_str()), Some(*s));
+            assert_eq!(
+                serde_json::to_string(s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+        }
+        for s in ProjectStatus::ALL {
+            assert_eq!(ProjectStatus::parse(s.as_str()), Some(*s));
+        }
+        assert_eq!(
+            CustomerKind::parse("oeffentlich"),
+            Some(CustomerKind::Oeffentlich)
+        );
+        assert_eq!(LvStatus::Zurueckgezogen.label(), "Zurückgezogen");
+        assert_eq!(LvStatus::default(), LvStatus::Entwurf);
+        assert_eq!(LvStatus::parse("Entwurf"), None);
+    }
+
+    #[test]
+    fn summary_from_older_server_gets_defaults() {
+        let json = r#"{"id":"6f1c1d5e-6c43-4f58-9d38-0f4d3d0b3c11","name":"Kita","format":"D83",
+            "file_name":"kita.d83","positions":2,"priced":1,"total":"12.50","revision":3,
+            "created_by":null,"created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}"#;
+        let s: LvSummary = serde_json::from_str(json).unwrap();
+        assert_eq!(s.status, LvStatus::Entwurf);
+        assert_eq!(s.discount_pct, Decimal::ZERO);
+        assert!(s.offer_nr.is_none() && s.project.is_none());
+    }
+
+    #[test]
+    fn offer_totals_round_commercially() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        // 1000,00 − 2,5 % = 975,00; 19 % USt = 185,25.
+        let t = offer_totals(d("1000"), d("2.5"), d("19"));
+        assert_eq!(
+            (t.discount, t.net_after_discount, t.vat, t.gross),
+            (d("25.00"), d("975.00"), d("185.25"), d("1160.25"))
+        );
+        // Halbe Cents runden auf: 0,125 € Nachlass → 0,13 €. Gleicher Fall wie
+        // `offer_total_rounds_like_offer_totals` in crates/db (SQL `lv_net!`).
+        let t = offer_totals(d("12.50"), d("1"), d("0"));
+        assert_eq!((t.discount, t.gross), (d("0.13"), d("12.37")));
+        // 100,05 × 19 % = 19,0095 → 19,01.
+        assert_eq!(offer_totals(d("100.05"), d("0"), d("19")).vat, d("19.01"));
+        assert_eq!(offer_totals(d("0"), d("10"), d("19")).gross, Decimal::ZERO);
+    }
+
+    #[test]
+    fn company_defaults_fill_missing_fields() {
+        let c: Company = serde_json::from_str(r#"{"name":"Grün GmbH"}"#).unwrap();
+        assert_eq!(c.name, "Grün GmbH");
+        assert_eq!(c.vat_pct, Decimal::from(19));
+        assert_eq!(c.offer_validity_days, 30);
     }
 
     #[test]

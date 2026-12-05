@@ -22,9 +22,9 @@ pub struct GaebImport {
     pub warnings: Vec<String>,
 }
 
-/// Liest GAEB DA XML. Liefert zusätzlich die OZ jedes `Item`-Elements in Dokumentreihenfolge;
-/// darüber ordnet der X84-Writer die Preise zu.
-pub(crate) fn read(xml: &str) -> Result<(GaebImport, Vec<Option<Oz>>), GaebError> {
+/// Liest GAEB DA XML. Liefert zusätzlich die OZ jedes `Item`-Elements in Dokumentreihenfolge
+/// (bzw. den Rohtext, wenn sie ungültig ist); darüber ordnet der X84-Writer die Preise zu.
+pub(crate) fn read(xml: &str) -> Result<(GaebImport, Vec<Result<Oz, String>>), GaebError> {
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
     if root.tag_name().name() != "GAEB" {
@@ -52,15 +52,17 @@ pub(crate) fn read(xml: &str) -> Result<(GaebImport, Vec<Option<Oz>>), GaebError
         .descendants()
         .filter(|n| is_element(n, "Item"))
         .collect();
+    let mut item_ozs = Vec::with_capacity(items.len());
     for &item in &items {
-        let oz = reader.entry_oz(item).as_deref().and_then(Oz::parse);
+        let raw = reader.entry_oz(item);
+        let oz = raw.as_deref().and_then(Oz::parse);
         let is_base = child_text(item, "ALNSerNo").is_some_and(|s| s.parse() == Ok(0u32));
         if let (true, Some(group), Some(oz)) = (is_base, child_text(item, "ALNGroupNo"), &oz) {
             reader.aln_base.insert(group.to_string(), oz.clone());
         }
+        item_ozs.push(oz.clone().ok_or_else(|| raw.unwrap_or_default()));
         reader.ozs.insert(item.id(), oz);
     }
-    let item_ozs = items.iter().map(|i| reader.ozs[&i.id()].clone()).collect();
 
     let nodes = reader.body(body);
     for name in std::mem::take(&mut reader.unknown) {

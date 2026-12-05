@@ -37,6 +37,10 @@ pub fn internal_router(state: AppState) -> Router {
 }
 
 #[cfg(test)]
+#[path = "app_db_tests.rs"]
+mod db_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
@@ -211,5 +215,21 @@ mod tests {
                 .unwrap()
                 .starts_with("text/css")
         );
+
+        let (status, headers, body) = call(
+            public_router(state(&d)),
+            Request::get("/static/htmx.min.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/javascript")
+        );
+        assert!(body.starts_with("var htmx=") && body.contains("version:\"2.0.4\""));
     }
 }

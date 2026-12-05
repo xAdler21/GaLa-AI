@@ -4,7 +4,8 @@
 //! Migrationen liegen in `crates/db/migrations/`. Nummernkreise:
 //! - `0001`–`0099`: Coordinator (Nutzer, Sitzungen, Einstellungen, Releases, Audit)
 //! - `0100`–`0199`: Dokumenten-Index (Dokumente, Chunks, Index-Aufgaben)
-//! - ab `0200`: LV-/Preis-Domäne (M1 ff.)
+//! - `0200`–`0299`: LV-/Preis-Domäne (M1 ff.)
+//! - `0300`–`0399`: Stammdaten und Angebotsverwaltung (Kunden, Projekte, Wiedervorlagen)
 //!
 //! Queries laufen zur Laufzeit (`sqlx::query`), nicht über die `query!`-Makros, damit der
 //! Build keine Datenbank braucht.
@@ -15,11 +16,15 @@ pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 pub mod audit;
+pub mod counters;
+pub mod customers;
 pub mod ek;
 pub mod index_status;
 pub mod lvs;
 pub mod prices;
+pub mod projects;
 pub mod releases;
+pub mod reminders;
 pub mod sessions;
 pub mod settings;
 pub mod users;
@@ -54,4 +59,38 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
 pub fn is_unique_violation(e: &SqlxError) -> bool {
     e.as_database_error()
         .is_some_and(|d| d.is_unique_violation())
+}
+
+/// Verletzt der Fehler eine Fremdschlüssel-Bedingung (z. B. Kunde hat noch Projekte)?
+/// `ON DELETE RESTRICT` meldet ab Postgres 18 den eigenen Code 23001 statt 23503.
+pub fn is_fk_violation(e: &SqlxError) -> bool {
+    e.as_database_error().is_some_and(|d| {
+        d.is_foreign_key_violation() || d.code().as_deref() == Some(RESTRICT_VIOLATION)
+    })
+}
+
+/// SQLSTATE `restrict_violation`.
+const RESTRICT_VIOLATION: &str = "23001";
+
+/// Muster für `ILIKE`: Teilwort, `%`, `_` und `\` im Suchtext gelten wörtlich.
+pub fn like_pattern(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() + 2);
+    out.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn like_pattern_escapes_wildcards() {
+        assert_eq!(super::like_pattern("Müller"), "%Müller%");
+        assert_eq!(super::like_pattern(r"10%_a\b"), r"%10\%\_a\\b%");
+    }
 }

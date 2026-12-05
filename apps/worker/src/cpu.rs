@@ -40,6 +40,7 @@ fn log_report(r: &SyncReport, took: Duration) {
         nur_zeitstempel = r.unchanged_touched,
         geloescht = r.deleted,
         fehler = r.errors,
+        unlesbar = r.unreadable,
         dauer_s = took.as_secs(),
         "Archiv-Scan abgeschlossen"
     );

@@ -2,22 +2,53 @@
 # Beendet laufende Sitzungen des Nutzers "claude", sobald der Zugang nicht
 # (mehr) erlaubt ist. Aufgerufen alle 30 s von gala-claude-reaper.timer (als root).
 #
-# "Zugang erlaubt" heißt hier genau: claude-keys liefert Schlüssel. Damit gelten
-# dieselben Regeln wie beim Login, einschließlich FAIL_MODE bei nicht
-# erreichbarem Coordinator (closed -> Sitzungen enden, open -> bleiben bestehen).
+# Beendet wird nur, wenn
+#   - der Schalter sicher aus ist (Coordinator antwortet mit enabled:false), oder
+#   - der Coordinator bei FAIL_MODE=closed länger als 2 Minuten nicht erreichbar ist.
+# Ein einzelner Netzfehler beendet also keine Sitzung. Bei FAIL_MODE=open bleiben
+# Sitzungen bestehen, solange der Coordinator nicht erreichbar ist.
 set -u
+
+LIB=${GALA_LIB:-/usr/local/lib/gala}
+# Seit wann (Unix-Zeit) der Coordinator nicht erreichbar ist; /run ist nach einem Neustart leer.
+SINCE=${GALA_RUN_DIR:-/run}/gala-claude-reaper.unreachable
+GRACE_S=120
 
 id claude >/dev/null 2>&1 || exit 0
 
-keys=$(/usr/local/lib/gala/claude-keys claude 2>/dev/null) || keys=""
-[ -n "$keys" ] && exit 0
+out=$("$LIB/claude-keys" --state 2>/dev/null) || out=""
+state=${out%% *}
+fail_mode=${out#* }
+
+case "$state" in
+  enabled)
+    rm -f "$SINCE"
+    exit 0
+    ;;
+  disabled)
+    rm -f "$SINCE"
+    ;;
+  *) # nicht erreichbar oder Antwort unbrauchbar
+    if [ "$fail_mode" = open ]; then
+      rm -f "$SINCE"
+      exit 0
+    fi
+    now=$(date +%s)
+    since=$(cat "$SINCE" 2>/dev/null) || since=""
+    if ! [[ $since =~ ^[0-9]+$ ]]; then
+      echo "$now" >"$SINCE"
+      exit 0
+    fi
+    [ $((now - since)) -ge "$GRACE_S" ] || exit 0
+    ;;
+esac
 
 # Gibt es überhaupt Prozesse/Sitzungen des Nutzers? Sonst nichts tun.
 if ! pgrep -u claude >/dev/null 2>&1 && ! loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | grep -qx claude; then
   exit 0
 fi
 
-echo "claude-Zugang aus: beende Sitzungen des Nutzers claude"
+echo "claude-Zugang aus (Zustand: ${state:-unbekannt}): beende Sitzungen des Nutzers claude"
 loginctl terminate-user claude 2>/dev/null || true
 sleep 1
 pkill -KILL -u claude 2>/dev/null || true

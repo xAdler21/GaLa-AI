@@ -1,6 +1,8 @@
 //! Zustand des Dokumenten-Index für das Admin-Panel: Worker, Warteschlange mit Durchsatz,
 //! laufende Aufgaben, die letzten OCR-Seiten, Fehler und das Sprachmodell (Chat).
 
+use std::time::Instant;
+
 use chrono::{DateTime, Duration, Utc};
 use db::index_status::{DocumentCount, TaskCount, TaskLine, Throughput, WorkerStatus};
 
@@ -13,6 +15,9 @@ use crate::templates::{
 /// Ein Worker gilt als ausgefallen, wenn so lange kein Lebenszeichen kam (er meldet sich
 /// alle 30 Sekunden).
 const ALIVE_SECS: i64 = 90;
+
+/// So lange gilt der gezählte Stand der Einkaufspreise.
+const EK_STATS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Arten der Aufgaben in fester Reihenfolge: (Kennung, Anzeige, zuständige Rolle).
 const KINDS: [(&str, &str, &str); 3] = [
@@ -34,13 +39,25 @@ pub async fn load(state: &AppState) -> Result<IndexStatusView, db::SqlxError> {
     v.failures = lines(db::index_status::recent_failures(&state.db, 30).await?);
     v.llm = llm_view(state).await;
     (v.prices, v.price_docs) = db::prices::stats(&state.db).await?;
-    v.ek = db::ek::stats(&state.db).await?;
+    v.ek = ek_stats_cached(state).await?;
     v.chats = state
         .chat_log
         .recent()
         .iter()
         .map(|e| chat_view(e, now))
         .collect();
+    Ok(v)
+}
+
+/// `db::ek::stats` zählt über alle Dokumente, das Fragment pollt aber alle 5 s je offenem Tab:
+/// höchstens einmal je `EK_STATS_TTL` neu zählen.
+async fn ek_stats_cached(state: &AppState) -> Result<(i64, i64, i64), db::SqlxError> {
+    let cached = *state.ek_stats.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, v)) = cached.filter(|(at, _)| at.elapsed() < EK_STATS_TTL) {
+        return Ok(v);
+    }
+    let v = db::ek::stats(&state.db).await?;
+    *state.ek_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), v));
     Ok(v)
 }
 

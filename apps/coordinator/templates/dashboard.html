@@ -63,6 +63,21 @@
     </form>
   </section>
 
+  <section class="card" id="einstellungen">
+    <h2>Einstellungen</h2>
+    <form method="post" action="/admin/settings" class="stack">
+      <label>Bietername (Satz 04 der D84)
+        <input name="bidder_name" value="{{ settings.bidder_name }}" maxlength="72" placeholder="z. B. Muster GaLaBau GmbH">
+      </label>
+      <p class="muted">Leer: In der D84 bleibt der Satz 04 der D83 stehen.</p>
+      <label>Mindestversion der Desktop-App
+        <input name="min_client_version" value="{{ settings.min_client_version }}" maxlength="50" placeholder="z. B. 0.1.6" pattern="[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.\-]+)?">
+      </label>
+      <p class="muted">Ältere Apps verlangen dann ein Update. Leer: keine Mindestversion.</p>
+      <button type="submit">Speichern</button>
+    </form>
+  </section>
+
   <section class="card" id="update">
     <h2>Server-Update</h2>
     <p>Installiert: <strong>{{ server_version }}</strong></p>

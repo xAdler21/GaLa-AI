@@ -38,6 +38,7 @@ main() {
     || { echo "Ref/Commit nicht gefunden: $ref" >&2; return 1; }
   g checkout --force --detach "$commit"
   echo "[gala-ocr] jetzt auf $(g log -1 --format='%h %s' "$commit")"
+  /bin/bash "$REPO/deploy/common/sync-host.sh"
 
   # Neue Images brauchen Platz (lokaler Build deutlich mehr); lieber vorher
   # abbrechen als mit voller Platte mittendrin.

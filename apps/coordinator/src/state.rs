@@ -1,7 +1,7 @@
 //! Gemeinsamer Anwendungszustand.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use db::PgPool;
 
@@ -22,7 +22,12 @@ pub struct AppState {
     pub chat_activity: ChatActivity,
     /// Kurzer Zeitlimit-Client für den LLM-Zustand im Admin-Panel.
     pub llm_status: Option<Arc<llm::LlmClient>>,
+    /// Zuletzt gezählter Stand der Einkaufspreise (teure Zählung, siehe `index_status`).
+    pub ek_stats: EkStatsCache,
 }
+
+/// Zeitpunkt und Zählerstand der letzten EK-Zählung.
+pub type EkStatsCache = Arc<Mutex<Option<(Instant, (i64, i64, i64))>>>;
 
 impl AppState {
     #[cfg(test)]
@@ -37,12 +42,13 @@ impl AppState {
         Self {
             db,
             cfg: Arc::new(cfg),
-            // 5 Fehlversuche je Nutzername + IP in 10 Minuten
-            limiter: LoginLimiter::new(5, Duration::from_secs(600)),
+            // In 10 Minuten: 5 Versuche je Nutzername + IP, 20 je IP
+            limiter: LoginLimiter::new(5, 20, Duration::from_secs(600)),
             chat,
             chat_log: ChatLog::default(),
             chat_activity: ChatActivity::default(),
             llm_status,
+            ek_stats: Arc::default(),
         }
     }
 }

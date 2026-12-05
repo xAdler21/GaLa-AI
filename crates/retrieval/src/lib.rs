@@ -346,6 +346,7 @@ impl PgVectorStore {
             });
         }
         let emb = Vector::from(query_emb);
+        let text_query = without_negations(query_text);
         let dense = sqlx::query(
             "SELECT c.id, d.rel_path, c.page, c.text \
              FROM chunk c JOIN document d ON d.id = c.document_id \
@@ -363,7 +364,7 @@ impl PgVectorStore {
              WHERE c.tsv @@ q \
              ORDER BY ts_rank_cd(c.tsv, q) DESC LIMIT $2",
         )
-        .bind(query_text)
+        .bind(&text_query)
         .bind(top_n)
         .fetch_all(&self.pool)
         .await?;
@@ -381,7 +382,7 @@ impl PgVectorStore {
              WHERE c.emb IS NOT NULL \
              ORDER BY c.emb <=> $2 LIMIT $3",
         )
-        .bind(query_text)
+        .bind(&text_query)
         .bind(emb)
         .bind(top_n)
         .fetch_all(&self.pool)
@@ -492,6 +493,29 @@ impl PgVectorStore {
     }
 }
 
+/// Entfernt ausgeschlossene Wörter (`-Beton`, `-"zwei Wörter"`) aus einer Websuche-Anfrage.
+/// Die Volltextsuche verknüpft die Wörter mit ODER; aus `'pflast' | !'beton'` würde fast jeder
+/// Chunk ein Treffer (und ein voller Scan).
+fn without_negations(query: &str) -> String {
+    let mut out = Vec::new();
+    let mut words = query.split_whitespace();
+    while let Some(w) = words.next() {
+        let Some(rest) = w.strip_prefix('-').filter(|r| !r.is_empty()) else {
+            out.push(w);
+            continue;
+        };
+        // Negierte Phrase: bis zum schließenden Anführungszeichen überspringen.
+        if rest.starts_with('"') && (rest.len() == 1 || !rest.ends_with('"')) {
+            for w in words.by_ref() {
+                if w.ends_with('"') {
+                    break;
+                }
+            }
+        }
+    }
+    out.join(" ")
+}
+
 /// `Angebote/2019` → `Angebote/2019/`; leer oder `/` → `""`.
 pub fn folder_prefix(path: &str) -> String {
     let p = path.trim().trim_matches('/');
@@ -542,6 +566,22 @@ mod tests {
         let out = diversify(ranked, |k| Some(k.as_bytes()[0]), 2, 3);
         let keys: Vec<_> = out.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["a1", "a2", "b1"]);
+    }
+
+    #[test]
+    fn negated_terms_are_dropped_before_or_search() {
+        assert_eq!(without_negations("Pflaster -Beton"), "Pflaster");
+        assert_eq!(
+            without_negations("Pflaster -\"Beton grau\" Kita"),
+            "Pflaster Kita"
+        );
+        assert_eq!(without_negations("-\"Beton\" Rinne"), "Rinne");
+        assert_eq!(without_negations("Rasen - Mahd"), "Rasen - Mahd");
+        assert_eq!(
+            without_negations("Hecken-Schnitt 2024"),
+            "Hecken-Schnitt 2024"
+        );
+        assert_eq!(without_negations("-Beton"), "");
     }
 
     #[test]

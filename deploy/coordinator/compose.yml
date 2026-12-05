@@ -89,6 +89,8 @@ services:
     container_name: gala-worker-cpu
     restart: unless-stopped
     init: true
+    # Nach SIGTERM wird die laufende Aufgabe noch abgeschlossen (Dockers Standard: 10 s).
+    stop_grace_period: 120s
     command: ["--role", "cpu"]
     depends_on:
       postgres:

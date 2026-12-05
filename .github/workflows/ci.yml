@@ -11,6 +11,18 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # Wegwerf-Datenbank für die DB-Tests (crates/db/tests, apps/coordinator/tests). Ohne
+    # GALA_TEST_DATABASE_URL überspringen die Tests sich selbst.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: gala-test
+          POSTGRES_DB: galatest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - name: Systempakete
@@ -32,5 +44,49 @@ jobs:
         run: cargo clippy -p worker --features worker/vision --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+        env:
+          GALA_TEST_DATABASE_URL: postgres://postgres:gala-test@localhost:5432/galatest
       - name: Client-Crates für WASM
         run: cargo check -p lv-model -p api-types --target wasm32-unknown-unknown
+      - name: Deploy-Skripte
+        run: |
+          for f in $(find deploy -name '*.sh') deploy/common/claude-access/claude-{keys,reaper}; do
+            bash -n "$f"
+          done
+          bash deploy/tests/run.sh
+
+  # Desktop-App: eigener Cargo-Workspace (Tauri + Leptos), wird sonst nirgends geprüft.
+  desktop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - name: Systempakete (Tauri unter Linux)
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
+          libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: true
+          cache-workspaces: apps/desktop
+      # tauri-build verlangt den Ordner der Oberfläche (sonst baut ihn erst trunk).
+      - name: Platzhalter für ui/dist
+        run: mkdir -p ui/dist
+      - name: Format
+        run: cargo fmt --all --check
+      # shortcut: Die Seiten unter ui/src/pages sind Platzhalter, bis sie neu gebaut sind; bis
+      # dahin meldet Clippy ungenutzte Komponenten und API-Funktionen (dead_code). Der Schritt
+      # läuft und zeigt die Fehler, macht den Job aber nicht rot; alle übrigen Befunde prüft der
+      # Schritt danach streng. Mit den neuen Seiten continue-on-error und den zweiten Schritt
+      # entfernen (keine dauerhafte -A dead_code-Lockerung).
+      - name: Clippy (Oberfläche, WASM)
+        continue-on-error: true
+        run: cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (Oberfläche, WASM, ohne dead_code)
+        run: cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings -A dead_code
+      - name: Clippy (Tauri)
+        run: cargo clippy -p gala-ai-desktop --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace

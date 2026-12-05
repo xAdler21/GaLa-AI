@@ -4,6 +4,8 @@
 //! kann und alles weiterrechnet. Titelsummen nutzen `SUBTOTAL(9; …)`: Das ignoriert verschachtelte
 //! Untertitel-Summen im Bereich, nichts wird doppelt gezählt.
 
+use std::borrow::Cow;
+
 use lv_model::{Decimal, Lv, Node, Position, PositionsArt, RoundingStrategy, Titel};
 use rust_decimal::prelude::ToPrimitive;
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workbook, Worksheet};
@@ -63,6 +65,8 @@ struct Formats {
     text: Format,
     remark: Format,
     menge: Format,
+    /// EP hat bis zu 3 Nachkommastellen.
+    ep: Format,
     money: Format,
     hint: Format,
     total_label: Format,
@@ -92,6 +96,9 @@ impl Formats {
             menge: Format::new()
                 .set_num_format("#,##0.000")
                 .set_align(FormatAlign::Top),
+            ep: Format::new()
+                .set_num_format("#,##0.00#")
+                .set_align(FormatAlign::Top),
             money: Format::new()
                 .set_num_format(money)
                 .set_align(FormatAlign::Top),
@@ -118,7 +125,7 @@ pub fn lv_to_xlsx(lv: &Lv, options: &XlsxOptions) -> Result<Vec<u8>, ExportError
     let sheet = workbook.add_worksheet();
     sheet.set_name("LV")?;
 
-    sheet.write_string_with_format(0, 0, &lv.name, &fmt.title)?;
+    sheet.write_string_with_format(0, 0, cell_text(&lv.name), &fmt.title)?;
     let (ep_label, gp_label) = (
         format!("EP [{}]", lv.currency),
         format!("GP [{}]", lv.currency),
@@ -181,7 +188,7 @@ impl SheetWriter<'_> {
                     self.sheet.write_string_with_format(
                         self.row,
                         self.cols.kurztext,
-                        text,
+                        cell_text(text),
                         &self.fmt.remark,
                     )?;
                     self.row += 1;
@@ -206,29 +213,43 @@ impl SheetWriter<'_> {
             } else {
                 label
             };
-            self.sheet
-                .write_string_with_format(self.row, col, value, &self.fmt.titel)?;
+            self.sheet.write_string_with_format(
+                self.row,
+                col,
+                cell_text(value),
+                &self.fmt.titel,
+            )?;
         }
         self.row += 1;
 
         let first = self.row;
         let sum = self.nodes(&titel.children)?;
-        let last = self.row.saturating_sub(1).max(first);
+        let last = self.row.saturating_sub(1);
 
         self.sheet.write_string_with_format(
             self.row,
             self.cols.kurztext,
-            format!("Summe {oz} {label}").trim_end(),
+            cell_text(format!("Summe {oz} {label}").trim_end()),
             &self.fmt.total_label,
         )?;
-        let gp = col_name(self.cols.gp);
-        let formula = format!("=SUBTOTAL(9,{gp}{}:{gp}{})", first + 1, last + 1);
-        self.sheet.write_formula_with_format(
-            self.row,
-            self.cols.gp,
-            Formula::new(formula).set_result(sum.to_string()),
-            &self.fmt.titel_sum,
-        )?;
+        if self.row == first {
+            // Leerer Titel: ein Bereich bis zur eigenen Zeile wäre ein Zirkelbezug.
+            self.sheet.write_number_with_format(
+                self.row,
+                self.cols.gp,
+                0.0,
+                &self.fmt.titel_sum,
+            )?;
+        } else {
+            let gp = col_name(self.cols.gp);
+            let formula = format!("=SUBTOTAL(9,{gp}{}:{gp}{})", first + 1, last + 1);
+            self.sheet.write_formula_with_format(
+                self.row,
+                self.cols.gp,
+                Formula::new(formula).set_result(sum.to_string()),
+                &self.fmt.titel_sum,
+            )?;
+        }
         self.row += 2;
         Ok(sum)
     }
@@ -242,12 +263,12 @@ impl SheetWriter<'_> {
         self.sheet.write_string_with_format(
             row,
             cols.kurztext,
-            p.kurztext.value.as_deref().unwrap_or_default(),
+            cell_text(p.kurztext.value.as_deref().unwrap_or_default()),
             &fmt.text,
         )?;
         if let (Some(col), Some(text)) = (cols.langtext, p.langtext.value.as_deref()) {
             self.sheet
-                .write_string_with_format(row, col, text, &fmt.text)?;
+                .write_string_with_format(row, col, cell_text(text), &fmt.text)?;
         }
         if let Some(menge) = p.menge.value {
             self.sheet
@@ -262,9 +283,11 @@ impl SheetWriter<'_> {
             self.sheet
                 .write_string_with_format(row, cols.einheit, einheit, &fmt.text)?;
         }
-        if let Some(ep) = p.ep.value {
+        // EP wie in der Abgabe (3 Stellen), damit die GP-Formel mit demselben Wert rechnet.
+        let ep = p.ep.value.map(round3);
+        if let Some(ep) = ep {
             self.sheet
-                .write_number_with_format(row, cols.ep, to_f64(ep), &fmt.money)?;
+                .write_number_with_format(row, cols.ep, to_f64(ep), &fmt.ep)?;
         }
 
         let hint = match p.art {
@@ -285,18 +308,34 @@ impl SheetWriter<'_> {
         let mut gp = Decimal::ZERO;
         if p.art.counts_towards_total() {
             let (ep_ref, menge_ref) = (cell(cols.ep, row), cell(cols.menge, row));
-            // Ohne Menge (Pauschale) ist der GP der EP.
-            let (formula, value) = match p.menge.value {
-                Some(_) => (format!("=ROUND({menge_ref}*{ep_ref},2)"), p.computed_gp()),
-                None => (format!("=ROUND({ep_ref},2)"), p.ep.value.map(round2)),
+            let formula = match (p.menge.value, ep, p.gp.value) {
+                (Some(_), Some(_), _) | (Some(_), None, None) => {
+                    Some((format!("=ROUND({menge_ref}*{ep_ref},2)"), p.computed_gp()))
+                }
+                // Ohne Menge (Pauschale) ist der GP der EP.
+                (None, Some(ep), stored) if stored.is_none_or(|g| g == round2(ep)) => {
+                    Some((format!("=ROUND({ep_ref},2)"), Some(round2(ep))))
+                }
+                (None, None, None) => Some((format!("=ROUND({ep_ref},2)"), None)),
+                // Menge oder EP fehlt (z. B. D84 ohne Texte), GP steht aber fest: als Wert.
+                _ => None,
             };
-            gp = value.unwrap_or(Decimal::ZERO);
-            self.sheet.write_formula_with_format(
-                row,
-                cols.gp,
-                Formula::new(formula).set_result(gp.to_string()),
-                &fmt.money,
-            )?;
+            match formula {
+                Some((formula, value)) => {
+                    gp = value.unwrap_or(Decimal::ZERO);
+                    self.sheet.write_formula_with_format(
+                        row,
+                        cols.gp,
+                        Formula::new(formula).set_result(gp.to_string()),
+                        &fmt.money,
+                    )?;
+                }
+                None => {
+                    gp = p.gp.value.unwrap_or(Decimal::ZERO);
+                    self.sheet
+                        .write_number_with_format(row, cols.gp, to_f64(gp), &fmt.money)?;
+                }
+            }
         }
         self.row += 1;
         Ok(gp)
@@ -365,6 +404,22 @@ impl SheetWriter<'_> {
 
 fn round2(value: Decimal) -> Decimal {
     value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+}
+
+fn round3(value: Decimal) -> Decimal {
+    value.round_dp_with_strategy(3, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// Excel erlaubt höchstens 32 767 Zeichen je Zelle; längere Texte werden mit Hinweis gekürzt,
+/// statt den ganzen Export scheitern zu lassen.
+fn cell_text(text: &str) -> Cow<'_, str> {
+    const MAX: usize = 32_767;
+    const NOTE: &str = "… (gekürzt)";
+    if text.chars().count() <= MAX {
+        return Cow::Borrowed(text);
+    }
+    let keep = MAX - NOTE.chars().count();
+    Cow::Owned(text.chars().take(keep).chain(NOTE.chars()).collect())
 }
 
 fn to_f64(value: Decimal) -> f64 {
@@ -550,6 +605,65 @@ mod tests {
             number(&values, row_of(&values, "Angebotssumme brutto"), 5),
             8972.6
         );
+    }
+
+    fn lv_of(nodes: Vec<Node>) -> Lv {
+        Lv { nodes, ..sample() }
+    }
+
+    #[test]
+    fn gp_without_quantity_uses_stored_value() {
+        // D84 ohne Texte: EP und GP aus Satz 23, keine Menge.
+        let mut p = Position::new(Oz::parse("01.0010").unwrap(), "Kurztext D84");
+        p.ep = Field::certain(dec!(12.345));
+        p.gp = Field::certain(dec!(308.63));
+        let lv = lv_of(vec![Node::Position(Box::new(p))]);
+        let (values, formulas) = open(lv_to_xlsx(&lv, &XlsxOptions::default()).unwrap());
+        let row = row_of(&values, "Kurztext D84");
+        assert_eq!(number(&values, row, 5), 308.63);
+        assert!(matches!(
+            formulas.get_value((row, 5)).map(String::as_str),
+            None | Some("")
+        ));
+        assert_eq!(
+            number(&values, row_of(&values, "Angebotssumme netto"), 5),
+            308.63
+        );
+    }
+
+    #[test]
+    fn empty_titel_sum_is_a_constant() {
+        let lv = lv_of(vec![titel("01", "Leer", vec![])]);
+        let (values, formulas) = open(lv_to_xlsx(&lv, &XlsxOptions::default()).unwrap());
+        let row = row_of(&values, "Summe 01 Leer");
+        assert_eq!(number(&values, row, 5), 0.0);
+        assert!(matches!(
+            formulas.get_value((row, 5)).map(String::as_str),
+            None | Some("")
+        ));
+    }
+
+    #[test]
+    fn overlong_texts_are_truncated() {
+        let mut p = Position::new(Oz::parse("01.0010").unwrap(), "Kurztext lang");
+        p.langtext = Field::certain("ä".repeat(40_000));
+        let lv = lv_of(vec![Node::Position(Box::new(p))]);
+        let options = XlsxOptions {
+            langtext: true,
+            vat_percent: None,
+        };
+        let (values, _) = open(lv_to_xlsx(&lv, &options).unwrap());
+        let row = row_of(&values, "Kurztext lang");
+        let Some(Data::String(text)) = values.get_value((row, 2)) else {
+            panic!("Langtext fehlt")
+        };
+        assert_eq!(text.chars().count(), 32_767);
+        assert!(text.ends_with("ä… (gekürzt)"));
+    }
+
+    #[test]
+    fn ep_format_shows_third_decimal() {
+        assert!(format!("{:?}", Formats::new().ep).contains("num_format: \"#,##0.00#\""));
     }
 
     #[test]

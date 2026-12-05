@@ -6,14 +6,21 @@ mod app;
 mod auth;
 mod chatbot;
 mod config;
+mod customers;
+mod dashboard;
 mod ek;
+#[cfg(test)]
+mod erp_tests;
 mod error;
+mod extract;
 mod files;
 mod index_status;
 mod internal;
 mod lvs;
 mod maintenance;
+mod projects;
 mod public;
+mod reminders;
 mod server_update;
 mod state;
 mod templates;
@@ -226,19 +233,12 @@ async fn release_command(database_url: &str, cmd: ReleaseCommand) -> anyhow::Res
     let cfg = Config::from_env()?;
     let pool = db::connect(database_url).await?;
     db::migrate(&pool).await?;
-    if db::releases::get_by_version(&pool, &version)
-        .await?
-        .is_some()
-    {
-        bail!("Version {version} existiert bereits");
-    }
     let target = files::safe_release_path(&cfg.releases_dir(), &version, &file_name)
         .context("Unsicherer Pfad")?;
     let dir = target.parent().context("Unsicherer Pfad")?;
-    std::fs::create_dir_all(dir)?;
-    std::fs::copy(&installer, &target)
-        .with_context(|| format!("{} nicht kopierbar", installer.display()))?;
 
+    // Erst die Zeile (Version ist UNIQUE), dann die Datei: bei gleichzeitigen Uploads derselben
+    // Version schreibt nur der Gewinner Dateien, und der Verlierer löscht keine fremden.
     let rec = db::releases::NewRelease {
         version: &version,
         platform: public::PLATFORM,
@@ -249,11 +249,13 @@ async fn release_command(database_url: &str, cmd: ReleaseCommand) -> anyhow::Res
     };
     let rel = match db::releases::insert(&pool, &rec).await {
         Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(dir);
-            return Err(e).context("Release konnte nicht gespeichert werden");
-        }
+        Err(e) if db::is_unique_violation(&e) => bail!("Version {version} existiert bereits"),
+        Err(e) => return Err(e).context("Release konnte nicht gespeichert werden"),
     };
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::copy(&installer, &target)) {
+        let _ = db::releases::delete(&pool, rel.id).await;
+        return Err(e).with_context(|| format!("{} nicht kopierbar", installer.display()));
+    }
     db::audit::record(
         &pool,
         None,

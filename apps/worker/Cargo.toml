@@ -24,6 +24,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+tempfile = "3.27.0"
+
 [features]
 default = []
 # Rolle `vision` auf der OCR-VM: Embeddings (BGE-M3) und OCR, beides auf der CPU.

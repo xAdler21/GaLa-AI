@@ -8,6 +8,6 @@ mod engine;
 mod triage;
 mod words;
 
-pub use engine::{PdfDoc, PdfEngine, PdfError};
+pub use engine::{MAX_RENDER_PIXELS, PdfDoc, PdfEngine, PdfError, capped_dpi};
 pub use triage::{OcrReason, PageDecision, TextLayerStats};
 pub use words::{CharBox, words_from_chars};

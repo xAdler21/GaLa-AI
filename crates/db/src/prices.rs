@@ -55,3 +55,52 @@ pub async fn stats(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
         .fetch_one(pool)
         .await
 }
+
+/// Preisauskunft: frühere Preise, deren Kurztext ein Wort enthält, das dem Suchtext ähnelt
+/// (Wortähnlichkeit ab 0,6, `<%`), ähnlichste und neueste zuerst. `query_idx` ist immer 1.
+pub async fn search(pool: &PgPool, query: &str, limit: i64) -> Result<Vec<PriceHit>, sqlx::Error> {
+    sqlx::query_as::<_, PriceHit>(
+        "SELECT 1::int4 AS query_idx, ep, menge, einheit, kurztext, lv_name, phase, rel_path, \
+                mtime, similarity \
+         FROM ( \
+             SELECT DISTINCT ON (p.kurztext, p.ep, p.einheit) \
+                    p.ep::text AS ep, p.menge::text AS menge, p.einheit, p.kurztext, p.lv_name, \
+                    p.phase, d.rel_path, d.mtime, \
+                    word_similarity($1, p.kurztext)::float4 AS similarity \
+             FROM price_ref p JOIN document d ON d.id = p.document_id \
+             WHERE $1 <% p.kurztext \
+             ORDER BY p.kurztext, p.ep, p.einheit, d.mtime DESC \
+         ) u \
+         ORDER BY similarity DESC, mtime DESC LIMIT $2",
+    )
+    .bind(query)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Wie [`search`] für Einkaufspreise aus Lieferantenbelegen (Artikelbezeichnung).
+pub async fn search_ek(
+    pool: &PgPool,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<crate::ek::EkHit>, sqlx::Error> {
+    sqlx::query_as::<_, crate::ek::EkHit>(
+        "SELECT 1::int4 AS query_idx, ep, menge, einheit, bezeichnung, lieferant, belegdatum, \
+                rel_path, mtime, similarity \
+         FROM ( \
+             SELECT DISTINCT ON (e.bezeichnung, e.ep, e.lieferant) \
+                    e.ep::text AS ep, e.menge::text AS menge, e.einheit, e.bezeichnung, \
+                    e.lieferant, e.belegdatum, d.rel_path, d.mtime, \
+                    word_similarity($1, e.bezeichnung)::float4 AS similarity \
+             FROM ek_price e JOIN document d ON d.id = e.document_id \
+             WHERE $1 <% e.bezeichnung \
+             ORDER BY e.bezeichnung, e.ep, e.lieferant, coalesce(e.belegdatum, d.mtime::date) DESC \
+         ) u \
+         ORDER BY similarity DESC, coalesce(belegdatum, mtime::date) DESC LIMIT $2",
+    )
+    .bind(query)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}

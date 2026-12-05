@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,14 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+
+use crate::state::AppState;
 
 /// Mindestlänge neuer Passwörter.
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// Höchstlänge eines Benutzernamens in Zeichen (Anlegen und Login).
+pub const MAX_USERNAME_CHARS: usize = 64;
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let hash = Argon2::default()
@@ -68,98 +73,199 @@ pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Optio
         .map(|(_, v)| v)
 }
 
-/// IP des Clients. Kommt die Verbindung von Loopback (Caddy), zählt `X-Forwarded-For`.
-pub fn client_ip(peer: Option<SocketAddr>, headers: &axum::http::HeaderMap) -> String {
-    let peer_ip = peer.map(|p| p.ip());
-    if peer_ip.is_none_or(|ip| ip.is_loopback())
-        && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return first.to_string();
+/// Höchstens so viele Passwortprüfungen gleichzeitig: argon2 braucht je ~19 MiB und einen Kern,
+/// unbegrenzt parallele Logins würden sonst den Speicher sprengen.
+static VERIFY_SLOTS: Semaphore = Semaphore::const_new(4);
+
+/// [`verify_password`] auf einem Blocking-Thread, höchstens 4 gleichzeitig (übrige warten).
+pub async fn verify_password_limited(password: String, hash: String) -> bool {
+    let Ok(permit) = VERIFY_SLOTS.acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        // Der Platz bleibt belegt, bis argon2 fertig ist, auch wenn der Client abbricht.
+        let _permit = permit;
+        verify_password(&password, &hash)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Netz in CIDR-Schreibweise (`10.0.0.0/8`, `fd00::/8`; ohne `/` eine einzelne Adresse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (ip, prefix) = match s.trim().split_once('/') {
+            Some((ip, p)) => (ip.parse::<IpAddr>().ok()?, Some(p.parse::<u8>().ok()?)),
+            None => (s.trim().parse::<IpAddr>().ok()?, None),
+        };
+        let ip = ip.to_canonical();
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        (prefix <= max).then_some(Self { net: ip, prefix })
     }
-    peer_ip.map_or_else(|| "unbekannt".into(), |ip| ip.to_string())
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let (net, ip, bits) = match (self.net, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => (u32::from(n).into(), u32::from(a).into(), 32),
+            (IpAddr::V6(n), IpAddr::V6(a)) => (u128::from(n), u128::from(a), 128),
+            _ => return false,
+        };
+        let shift = bits - u32::from(self.prefix);
+        net.checked_shr(shift) == ip.checked_shr(shift)
+    }
+}
+
+/// Darf `ip` uns `X-Forwarded-For` liefern? Ohne Liste (`GALA_TRUSTED_PROXIES`): Loopback und
+/// private Netze (RFC 1918, ULA, Link-Local), denn Caddy verbindet aus dem Docker-Netz.
+fn trusted_proxy(ip: IpAddr, proxies: &[Cidr]) -> bool {
+    if !proxies.is_empty() {
+        return proxies.iter().any(|c| c.contains(ip));
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// IP des Clients. Kommt die Verbindung von einem vertrauenswürdigen Proxy, zählt
+/// `X-Forwarded-For`: von rechts der erste Eintrag, der kein vertrauenswürdiger Proxy ist
+/// (sonst der linke). Caddy ersetzt den Header fremder Clients, statt ihn zu ergänzen.
+pub fn client_ip(
+    peer: Option<SocketAddr>,
+    headers: &axum::http::HeaderMap,
+    proxies: &[Cidr],
+) -> String {
+    let mut ip = peer.map(|p| p.ip().to_canonical());
+    if ip.is_none_or(|p| trusted_proxy(p, proxies)) {
+        let hops: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .collect();
+        for hop in hops.iter().rev() {
+            let Ok(addr) = hop.parse::<IpAddr>() else {
+                break;
+            };
+            ip = Some(addr.to_canonical());
+            if !trusted_proxy(addr, proxies) {
+                break;
+            }
+        }
+    }
+    ip.map_or_else(|| "unbekannt".into(), |ip| ip.to_string())
 }
 
 /// Extractor für die Client-IP (nie fehlerhaft).
 pub struct ClientIp(pub String);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0);
-        Ok(Self(client_ip(peer, &parts.headers)))
+        Ok(Self(client_ip(
+            peer,
+            &parts.headers,
+            &state.cfg.trusted_proxies,
+        )))
     }
 }
 
-/// Einfache Begrenzung fehlgeschlagener Logins je Nutzername + IP (nur im Speicher).
+/// Begrenzung der Login-Versuche (nur im Speicher), zweifach: je Nutzername + IP (schützt ein
+/// Konto, ohne dass ein Fremder es von überall aussperren kann) und je IP über alle Namen
+/// (gegen das Durchprobieren vieler Namen).
 #[derive(Clone)]
 pub struct LoginLimiter {
     inner: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
-    max_failures: usize,
+    per_user_ip: usize,
+    per_ip: usize,
     window: Duration,
 }
 
 impl LoginLimiter {
-    pub fn new(max_failures: usize, window: Duration) -> Self {
+    pub fn new(per_user_ip: usize, per_ip: usize, window: Duration) -> Self {
         Self {
             inner: Arc::default(),
-            max_failures,
+            per_user_ip,
+            per_ip,
             window,
         }
     }
 
-    fn key(username: &str, ip: &str) -> String {
-        format!("{}|{ip}", username.to_lowercase())
+    fn keys(username: &str, ip: &str) -> [String; 2] {
+        [
+            format!("u:{}|{ip}", username.to_lowercase()),
+            format!("ip:{ip}"),
+        ]
     }
 
-    /// Ist der Schlüssel aktuell gesperrt? Liefert die Wartezeit.
-    pub fn blocked(&self, username: &str, ip: &str) -> Option<Duration> {
-        self.blocked_at(username, ip, Instant::now())
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Instant>>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn blocked_at(&self, username: &str, ip: &str, now: Instant) -> Option<Duration> {
-        let mut map = self.inner.lock().ok()?;
-        let list = map.get_mut(&Self::key(username, ip))?;
-        list.retain(|t| now.duration_since(*t) < self.window);
-        if list.len() >= self.max_failures {
-            let oldest = *list.first()?;
-            Some(self.window.saturating_sub(now.duration_since(oldest)))
-        } else {
-            None
+    /// Zählt einen Versuch, bevor das Passwort geprüft wird: parallele Anfragen können die
+    /// Grenze so nicht überholen. Gesperrt: `Err(Wartezeit)`, der Versuch zählt dann nicht.
+    pub fn try_begin(&self, username: &str, ip: &str) -> Result<(), Duration> {
+        self.try_begin_at(username, ip, Instant::now())
+    }
+
+    fn try_begin_at(&self, username: &str, ip: &str, now: Instant) -> Result<(), Duration> {
+        let mut map = self.lock();
+        let keys = Self::keys(username, ip);
+        let mut wait: Option<Duration> = None;
+        for (key, max) in keys.iter().zip([self.per_user_ip, self.per_ip]) {
+            // Nur vorhandene Einträge prüfen: abgelehnte Versuche dürfen keine neuen Schlüssel
+            // anlegen, sonst füllt ein gesperrter Client den Speicher mit Fantasienamen.
+            let Some(list) = map.get_mut(key) else {
+                continue;
+            };
+            list.retain(|t| now.duration_since(*t) < self.window);
+            if let Some(oldest) = list.first().filter(|_| list.len() >= max) {
+                let w = self.window.saturating_sub(now.duration_since(*oldest));
+                wait = Some(wait.map_or(w, |x| x.max(w)));
+            }
         }
-    }
-
-    pub fn record_failure(&self, username: &str, ip: &str) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.entry(Self::key(username, ip))
-                .or_default()
-                .push(Instant::now());
+        if let Some(w) = wait {
+            return Err(w);
         }
+        for key in keys {
+            map.entry(key).or_default().push(now);
+        }
+        Ok(())
     }
 
-    pub fn clear(&self, username: &str, ip: &str) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.remove(&Self::key(username, ip));
+    /// Anmeldung gelungen: Versuche des Kontos von dieser IP vergessen, den Versuch bei der IP
+    /// zurücknehmen.
+    pub fn succeeded(&self, username: &str, ip: &str) {
+        let mut map = self.lock();
+        let [user_key, ip_key] = Self::keys(username, ip);
+        map.remove(&user_key);
+        if let Some(list) = map.get_mut(&ip_key) {
+            list.pop();
         }
     }
 
     /// Entfernt abgelaufene Einträge (periodisch aufrufen).
     pub fn prune(&self) {
         let now = Instant::now();
-        if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, list| {
-                list.retain(|t| now.duration_since(*t) < self.window);
-                !list.is_empty()
-            });
-        }
+        self.lock().retain(|_, list| {
+            list.retain(|t| now.duration_since(*t) < self.window);
+            !list.is_empty()
+        });
     }
 }
 
@@ -220,41 +326,139 @@ mod tests {
         assert_eq!(cookie_value(&h, "x"), None);
     }
 
-    #[test]
-    fn forwarded_for_only_from_loopback() {
+    fn xff(v: &'static str) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("10.0.0.5, 127.0.0.1"),
-        );
-        let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let ext: SocketAddr = "192.168.1.9:5000".parse().unwrap();
-        assert_eq!(client_ip(Some(lo), &h), "10.0.0.5");
-        assert_eq!(client_ip(Some(ext), &h), "192.168.1.9");
+        h.insert("x-forwarded-for", HeaderValue::from_static(v));
+        h
     }
 
     #[test]
-    fn limiter_blocks_after_max_failures_and_clears() {
-        let l = LoginLimiter::new(3, Duration::from_secs(60));
-        for _ in 0..2 {
-            l.record_failure("Anna", "1.2.3.4");
+    fn forwarded_for_from_loopback_and_private_proxies() {
+        let h = xff("10.0.0.5, 127.0.0.1");
+        let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        // Caddy im Docker-Netz
+        let docker: SocketAddr = "172.18.0.3:5000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:172.18.0.3]:5000".parse().unwrap();
+        let ext: SocketAddr = "203.0.113.9:5000".parse().unwrap();
+        assert_eq!(client_ip(Some(lo), &h, &[]), "10.0.0.5");
+        assert_eq!(client_ip(Some(docker), &h, &[]), "10.0.0.5");
+        assert_eq!(client_ip(Some(mapped), &h, &[]), "10.0.0.5");
+        // fremde Gegenstelle: Header zählt nicht
+        assert_eq!(client_ip(Some(ext), &h, &[]), "203.0.113.9");
+        // ohne Header: die Gegenstelle selbst
+        assert_eq!(
+            client_ip(Some(docker), &HeaderMap::new(), &[]),
+            "172.18.0.3"
+        );
+    }
+
+    #[test]
+    fn forwarded_for_takes_rightmost_untrusted_hop() {
+        let docker: SocketAddr = "172.18.0.3:5000".parse().unwrap();
+        // Gefälschter linker Eintrag, dahinter die echte öffentliche Adresse
+        let h = xff("1.1.1.1, 198.51.100.7, 10.0.0.2");
+        assert_eq!(client_ip(Some(docker), &h, &[]), "198.51.100.7");
+        // Unlesbarer Eintrag: letzter lesbarer davor
+        assert_eq!(
+            client_ip(Some(docker), &xff("kaputt, 10.0.0.9"), &[]),
+            "10.0.0.9"
+        );
+    }
+
+    #[test]
+    fn configured_proxies_replace_default() {
+        let proxies = [Cidr::parse("172.18.0.0/16").unwrap()];
+        let caddy: SocketAddr = "172.18.0.3:5000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:5000".parse().unwrap();
+        let h = xff("10.0.0.5");
+        assert_eq!(client_ip(Some(caddy), &h, &proxies), "10.0.0.5");
+        // private, aber nicht in der Liste: Header zählt nicht
+        assert_eq!(client_ip(Some(lan), &h, &proxies), "192.168.1.9");
+    }
+
+    #[test]
+    fn cidr_parsing_and_matching() {
+        let c = Cidr::parse("10.10.0.0/16").unwrap();
+        assert!(c.contains("10.10.200.1".parse().unwrap()));
+        assert!(!c.contains("10.11.0.1".parse().unwrap()));
+        assert!(c.contains("::ffff:10.10.0.1".parse().unwrap()));
+        let single = Cidr::parse("192.168.1.5").unwrap();
+        assert!(single.contains("192.168.1.5".parse().unwrap()));
+        assert!(!single.contains("192.168.1.6".parse().unwrap()));
+        let v6 = Cidr::parse("fd00::/8").unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        assert!(!v6.contains("10.0.0.1".parse().unwrap()));
+        assert!(
+            Cidr::parse("::/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+        assert!(
+            Cidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        for bad in ["", "10.0.0.0/33", "fd00::/129", "x/8", "10.0.0.0/-1"] {
+            assert_eq!(Cidr::parse(bad), None, "{bad}");
         }
-        assert!(l.blocked("anna", "1.2.3.4").is_none());
-        l.record_failure("anna", "1.2.3.4");
-        assert!(l.blocked("ANNA", "1.2.3.4").is_some());
-        assert!(l.blocked("anna", "9.9.9.9").is_none());
-        l.clear("anna", "1.2.3.4");
-        assert!(l.blocked("anna", "1.2.3.4").is_none());
+    }
+
+    #[test]
+    fn limiter_counts_before_check_and_success_resets() {
+        let l = LoginLimiter::new(3, 100, Duration::from_secs(60));
+        for _ in 0..3 {
+            assert!(l.try_begin("Anna", "1.2.3.4").is_ok());
+        }
+        // Der vierte Versuch wird abgelehnt, bevor das Passwort geprüft wird.
+        assert!(l.try_begin("ANNA", "1.2.3.4").is_err());
+        // Anderer Ort: der Admin ist dort nicht ausgesperrt.
+        assert!(l.try_begin("anna", "9.9.9.9").is_ok());
+        l.succeeded("anna", "1.2.3.4");
+        assert!(l.try_begin("anna", "1.2.3.4").is_ok());
+    }
+
+    #[test]
+    fn limiter_limits_per_ip_across_usernames() {
+        let l = LoginLimiter::new(5, 3, Duration::from_secs(60));
+        for name in ["a", "b", "c"] {
+            assert!(l.try_begin(name, "6.6.6.6").is_ok());
+        }
+        assert!(l.try_begin("d", "6.6.6.6").is_err());
+        assert!(l.try_begin("d", "7.7.7.7").is_ok());
+        // Ein Erfolg nimmt den eigenen Versuch bei der IP zurück.
+        l.succeeded("c", "6.6.6.6");
+        assert!(l.try_begin("d", "6.6.6.6").is_ok());
+    }
+
+    #[test]
+    fn rejected_attempts_create_no_entries() {
+        let l = LoginLimiter::new(5, 2, Duration::from_secs(60));
+        assert!(l.try_begin("a", "6.6.6.6").is_ok());
+        assert!(l.try_begin("b", "6.6.6.6").is_ok());
+        for i in 0..100 {
+            assert!(l.try_begin(&format!("x{i}"), "6.6.6.6").is_err());
+        }
+        // Nur die zwei angenommenen Versuche (je Name + IP) und der IP-Schlüssel.
+        assert_eq!(l.lock().len(), 3);
     }
 
     #[test]
     fn limiter_window_expires() {
-        let l = LoginLimiter::new(1, Duration::from_secs(10));
-        l.record_failure("a", "ip");
-        assert!(l.blocked_at("a", "ip", Instant::now()).is_some());
+        let l = LoginLimiter::new(1, 10, Duration::from_secs(10));
+        let now = Instant::now();
+        assert!(l.try_begin_at("a", "ip", now).is_ok());
+        let wait = l.try_begin_at("a", "ip", now).unwrap_err();
+        assert!(wait <= Duration::from_secs(10));
         assert!(
-            l.blocked_at("a", "ip", Instant::now() + Duration::from_secs(11))
-                .is_none()
+            l.try_begin_at("a", "ip", now + Duration::from_secs(11))
+                .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn limited_verification_checks_password() {
+        let h = hash_password("geheim123").unwrap();
+        assert!(verify_password_limited("geheim123".into(), h.clone()).await);
+        assert!(!verify_password_limited("falsch".into(), h).await);
     }
 }

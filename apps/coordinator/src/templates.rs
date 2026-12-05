@@ -49,6 +49,12 @@ pub struct UpdateStatusView {
     pub log: String,
 }
 
+/// Einstellungen aus der Tabelle `setting` (leer: nicht gesetzt).
+pub struct SettingsView {
+    pub bidder_name: String,
+    pub min_client_version: String,
+}
+
 pub struct ReleaseView {
     pub id: String,
     pub version: String,
@@ -172,6 +178,7 @@ pub struct DashboardTemplate {
     pub claude: ClaudeView,
     pub update: UpdateStatusView,
     pub index: IndexStatusView,
+    pub settings: SettingsView,
     pub releases: Vec<ReleaseView>,
     pub users: Vec<UserView>,
     pub audit: Vec<AuditView>,
@@ -267,11 +274,19 @@ mod tests {
                 log: "zeile <1>".into(),
             },
             index: sample_index(),
+            settings: SettingsView {
+                bidder_name: "Muster <GaLaBau>".into(),
+                min_client_version: "0.1.6".into(),
+            },
             releases: vec![],
             users: vec![],
             audit: vec![],
         };
         let html = t.render().unwrap();
+        assert!(html.contains("action=\"/admin/settings\""));
+        assert!(html.contains("value=\"0.1.6\""));
+        assert!(!html.contains("Muster <GaLaBau>"));
+        assert!(html.contains("/static/htmx.min.js") && !html.contains("unpkg.com"));
         assert!(html.contains("Wartungsmodus"));
         assert!(html.contains("Claude-Zugang"));
         assert!(html.contains("hx-trigger"));

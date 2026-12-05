@@ -23,6 +23,9 @@ services:
     container_name: gala-worker-vision
     restart: unless-stopped
     init: true
+    # Nach SIGTERM wird die laufende Aufgabe noch abgeschlossen (OCR einer Seite dauert auf der
+    # CPU bis zu einer Minute); Dockers Standard von 10 s bräche sie ab.
+    stop_grace_period: 120s
     command: ["--role", "vision"]
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-gala}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in /etc/gala/ocr.env setzen}@gala-coordinator:5432/${POSTGRES_DB:-gala}
@@ -45,7 +48,14 @@ services:
         read_only: true
         bind:
           propagation: rslave
-      - /srv/gala/data:/srv/gala/data
+      # rslave wie beim NAS: bootet gala-ocr vor gala-coordinator, wird der NFS-Share erst
+      # später eingebunden. Ohne Markierung .gala-share startet der Worker nicht (sonst landete
+      # der Modell-Cache auf der lokalen Platte).
+      - type: bind
+        source: /srv/gala/data
+        target: /srv/gala/data
+        bind:
+          propagation: rslave
       # Heruntergeladene OCR-/Embedding-Modelle
       - oar-models:/var/cache/gala/oar
     extra_hosts:

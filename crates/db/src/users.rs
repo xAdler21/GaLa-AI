@@ -71,20 +71,51 @@ pub async fn list(pool: &PgPool) -> Result<Vec<User>, sqlx::Error> {
     .await
 }
 
-/// Sperrt bzw. entsperrt einen Nutzer. Beim Sperren werden alle Sitzungen gelöscht.
-pub async fn set_disabled(pool: &PgPool, id: Uuid, disabled: bool) -> Result<bool, sqlx::Error> {
+/// Ergebnis von [`set_disabled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetDisabled {
+    Changed,
+    NotFound,
+    /// Der Nutzer ist der letzte aktive Admin und bleibt aktiv.
+    LastAdmin,
+}
+
+/// Sperrt bzw. entsperrt einen Nutzer. Beim Sperren werden alle Sitzungen gelöscht; der letzte
+/// aktive Admin lässt sich nicht sperren.
+pub async fn set_disabled(
+    pool: &PgPool,
+    id: Uuid,
+    disabled: bool,
+) -> Result<SetDisabled, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if disabled {
+        // Sperrt die Zeilen aller aktiven Admins: zwei Admins, die sich gleichzeitig gegenseitig
+        // sperren, laufen so nacheinander, und der zweite sieht den ersten schon gesperrt.
+        let admins: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM app_user WHERE role = 'admin' AND NOT disabled FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if admins.contains(&id) && admins.len() <= 1 {
+            return Ok(SetDisabled::LastAdmin);
+        }
+    }
     let res = sqlx::query("UPDATE app_user SET disabled = $2 WHERE id = $1")
         .bind(id)
         .bind(disabled)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    if res.rows_affected() == 0 {
+        return Ok(SetDisabled::NotFound);
+    }
     if disabled {
         sqlx::query("DELETE FROM session WHERE user_id = $1")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
-    Ok(res.rows_affected() > 0)
+    tx.commit().await?;
+    Ok(SetDisabled::Changed)
 }
 
 /// Setzt ein neues Passwort (Hash) und beendet alle Sitzungen des Nutzers.
@@ -93,15 +124,17 @@ pub async fn set_password_by_id(
     id: Uuid,
     pw_hash: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("UPDATE app_user SET pw_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(pw_hash)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM session WHERE user_id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -114,11 +147,4 @@ pub async fn set_password_by_username(
         Some(u) => set_password_by_id(pool, u.id, pw_hash).await,
         None => Ok(false),
     }
-}
-
-/// Anzahl aktiver Admins (für „letzten Admin nicht sperren“).
-pub async fn count_active_admins(pool: &PgPool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM app_user WHERE role = 'admin' AND NOT disabled")
-        .fetch_one(pool)
-        .await
 }

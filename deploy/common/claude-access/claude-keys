@@ -6,14 +6,22 @@
 # "Claude-Zugang" im Admin-Panel an ist; sonst nichts (= Login abgelehnt).
 # Für jeden anderen Nutzer als "claude" wird nie etwas ausgegeben.
 #
+#   /usr/local/lib/gala/claude-keys --state
+# gibt stattdessen "<zustand> <fail_mode>" aus (enabled|disabled|unreachable, closed|open),
+# für claude-reaper.
+#
 # Konfiguration (optional) in /etc/gala/claude-access.conf, nur diese Zeilen:
 #   FAIL_MODE=closed|open     Verhalten, wenn der Coordinator nicht erreichbar ist
 #                             (Standard: closed = kein Zugang)
 #   COORDINATOR_URL=http://gala-coordinator:8081
 set -u
 
-user=${1:-}
-[ "$user" = "claude" ] || exit 0
+mode=keys
+case "${1:-}" in
+  claude) ;;
+  --state) mode=state ;;
+  *) exit 0 ;;
+esac
 
 CONF=/etc/gala/claude-access.conf
 KEYS=/etc/gala/claude_authorized_keys
@@ -33,7 +41,8 @@ emit_keys() {
   exit 0
 }
 
-# Antwort: {"enabled": true|false, "changed_at": ...}
+# Antwort: {"enabled": true|false, "changed_at": ...}. Unbrauchbare Antwort = nicht erreichbar.
+state=unreachable
 if resp=$(curl -fsS --max-time 3 "$COORDINATOR_URL/internal/claude-access" 2>/dev/null); then
   if command -v jq >/dev/null 2>&1; then
     enabled=$(printf '%s' "$resp" | jq -r 'if (.enabled | type) == "boolean" then .enabled else "invalid" end' 2>/dev/null) || enabled=invalid
@@ -45,14 +54,17 @@ if resp=$(curl -fsS --max-time 3 "$COORDINATOR_URL/internal/claude-access" 2>/de
     enabled=invalid
   fi
   case "$enabled" in
-    true) emit_keys ;;
-    false) exit 0 ;;
+    true) state=enabled ;;
+    false) state=disabled ;;
   esac
-  # sonst: Antwort unbrauchbar, wie "nicht erreichbar" behandeln
 fi
 
-# Coordinator nicht erreichbar (oder Antwort ungültig)
-if [ "$FAIL_MODE" = "open" ]; then
-  emit_keys
+if [ "$mode" = state ]; then
+  printf '%s %s\n' "$state" "$FAIL_MODE"
+  exit 0
 fi
+case "$state" in
+  enabled) emit_keys ;;
+  unreachable) [ "$FAIL_MODE" = "open" ] && emit_keys ;;
+esac
 exit 0

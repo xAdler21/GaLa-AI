@@ -174,6 +174,50 @@ async fn chat_stream(
     ))
 }
 
+/// Prüft den Pfad für [`api`]: relativ zu `/api/v1`, ohne Schema, Host, Punkt-Segmente oder
+/// Steuerzeichen. Im Pfadteil vor `?` ist `%` verboten, weil die URL-Normalisierung `%2e%2e`
+/// wie `..` behandelt; die Oberfläche setzt dort nur UUIDs und ASCII ein. Der Query-String darf
+/// Prozent-Kodierung und Punkte enthalten (Suchbegriffe).
+fn check_api_path(path: &str) -> CmdResult<&str> {
+    let route = path.split('?').next().unwrap_or_default();
+    let ok = path.starts_with('/')
+        && !path.starts_with("//")
+        && path.len() <= 2048
+        && !route.contains('%')
+        && !route.split('/').any(|seg| seg == "." || seg == "..")
+        && !path.contains("://")
+        && !path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '#' | '\\'));
+    if ok {
+        Ok(path)
+    } else {
+        Err(err("invalid_request", "Ungültiger API-Pfad."))
+    }
+}
+
+/// Allgemeiner Aufruf der Desktop-API (`/api/v1{path}`, Bearer-Token). Neue Routen brauchen so
+/// keinen eigenen Command; die DTOs prüft die Oberfläche beim Auspacken (`api-types`).
+#[tauri::command]
+async fn api(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> CmdResult<serde_json::Value> {
+    let method = match method.as_str() {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        _ => return Err(err("invalid_request", "Unbekannte HTTP-Methode.")),
+    };
+    let path = check_api_path(&path)?;
+    net::authed(&app, &state.http, method, path, body.as_ref()).await
+}
+
 fn main() {
     let state = AppState {
         http: net::build_client(),
@@ -195,6 +239,7 @@ fn main() {
             logout,
             me,
             chat_stream,
+            api,
             lvs::lv_list,
             lvs::lv_import,
             lvs::lv_get,
@@ -208,4 +253,40 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("GaLa-AI konnte nicht gestartet werden");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_api_path;
+
+    #[test]
+    fn api_paths_stay_below_api_v1() {
+        for ok in [
+            "/customers",
+            "/customers?q=M%C3%BCller&archived=true",
+            "/lvs/6f1c1d5e-6c43-4f58-9d38-0f4d3d0b3c11/meta",
+            "/customers?q=z.B..",
+            "/customers?q=a%2E%2E",
+        ] {
+            assert!(check_api_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "customers",
+            "//evil.example/x",
+            "/../admin",
+            "/a/..",
+            "/./x",
+            "/%2e%2e/admin",
+            "/.%2E/x",
+            "/%2E%2e/%2e%2e/admin",
+            "/x?u=http://evil",
+            "/a b",
+            "/a\nb",
+            "/a#b",
+            r"/a\b",
+            "",
+        ] {
+            assert!(check_api_path(bad).is_err(), "{bad:?}");
+        }
+    }
 }

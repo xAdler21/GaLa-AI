@@ -31,8 +31,16 @@ pub enum GaebError {
     Missing(&'static str),
     #[error("Zeichenkodierung {0:?} wird nicht unterstützt")]
     Encoding(String),
-    #[error("X84 konnte nicht geschrieben werden: {0}")]
+    #[error("Angebotsabgabe konnte nicht geschrieben werden: {0}")]
     Write(String),
+}
+
+/// Eintrag in `missing_prices` für eine Position ohne gültige OZ (Rohtext der OZ).
+pub(crate) fn unnumbered(raw: &str) -> String {
+    match raw.trim() {
+        "" => "ohne OZ".to_string(),
+        raw => raw.to_string(),
+    }
 }
 
 /// Vermerk des exportierenden Programms statt eines LV- oder Projektnamens (DATAflor schreibt

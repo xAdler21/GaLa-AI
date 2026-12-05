@@ -35,10 +35,23 @@ pub async fn lv_import(
     state: State<'_, AppState>,
     file_name: String,
     data: Vec<u8>,
+    project_id: Option<String>,
 ) -> CmdResult<LvDetail> {
+    let project_id = match project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => Some(
+            id.parse()
+                .map_err(|_| err("invalid_request", "Ungültige Projekt-ID."))?,
+        ),
+        None => None,
+    };
     let body = LvImportRequest {
         file_name,
         data_base64: B64.encode(data),
+        project_id,
     };
     net::authed(&app, &state.http, Method::POST, "/lvs", Some(&body)).await
 }

@@ -14,8 +14,9 @@ use crate::{GaebError, Phase, read};
 #[derive(Debug, Clone)]
 pub struct X84Export {
     pub xml: String,
-    /// Positionen ohne Einheitspreis; sie stehen ohne Preis im X84.
-    pub missing_prices: Vec<Oz>,
+    /// OZ der Positionen ohne Einheitspreis; sie stehen ohne Preis im X84. Positionen mit
+    /// ungültiger OZ (nicht bepreisbar) erscheinen mit ihrem Rohtext.
+    pub missing_prices: Vec<String>,
 }
 
 /// Erzeugt die Angebotsabgabe X84 aus der Original-Ausschreibung (meist X83) und den Preisen
@@ -24,7 +25,8 @@ pub struct X84Export {
 /// Die Datei wird als Ereignisstrom durchgereicht und nur minimal verändert:
 /// - `DP` wird 84, Namespace und `schemaLocation` zeigen auf DA84,
 /// - jedes bepreiste `Item` bekommt `UP`/`IT` direkt hinter `QU` (sonst vor `Description`),
-/// - vorhandene Preisangaben (Re-Export eines X84) werden ersetzt.
+/// - vorhandene Preisangaben (Re-Export eines X84) werden ersetzt,
+/// - Summen (`Totals` in `BoQInfo`/`BoQCtgy`) entfallen, damit keine veralteten stehen bleiben.
 pub fn write_x84(original_xml: &str, lv: &Lv) -> Result<X84Export, GaebError> {
     let (import, item_ozs) = read::read(original_xml)?;
     let source_dp = import.phase.dp();
@@ -41,13 +43,16 @@ pub fn write_x84(original_xml: &str, lv: &Lv) -> Result<X84Export, GaebError> {
         .collect();
     let item_prices: Vec<Option<(Decimal, Decimal)>> = item_ozs
         .iter()
-        .map(|oz| oz.as_ref().and_then(|oz| prices.get(oz).copied()))
+        .map(|oz| oz.as_ref().ok().and_then(|oz| prices.get(oz).copied()))
         .collect();
     let missing_prices = item_ozs
         .iter()
-        .flatten()
-        .filter(|oz| !prices.contains_key(oz))
-        .cloned()
+        .zip(&item_prices)
+        .filter(|(_, price)| price.is_none())
+        .map(|(oz, _)| match oz {
+            Ok(oz) => oz.to_string(),
+            Err(raw) => crate::unnumbered(raw),
+        })
         .collect();
 
     let xml = transform(original_xml, source_dp, &item_prices)?;
@@ -97,6 +102,10 @@ fn transform(
                     continue;
                 }
                 let name = start.local_name().as_ref().to_string();
+                if name == "Totals" {
+                    skip_from = Some(depth);
+                    continue;
+                }
                 if let Some(state) = item.as_mut().filter(|s| depth == s.depth + 1) {
                     if is_price_element(&name) {
                         skip_from = Some(depth);
@@ -128,6 +137,9 @@ fn transform(
                     continue;
                 }
                 let name = empty.local_name().as_ref().to_string();
+                if name == "Totals" {
+                    continue;
+                }
                 if let Some(state) = item.as_mut().filter(|s| depth == s.depth) {
                     if is_price_element(&name) {
                         continue;
@@ -219,17 +231,19 @@ fn insert_prices(writer: &mut Writer<Vec<u8>>, state: &mut ItemState) -> std::io
     Ok(())
 }
 
-/// Namespace (`…/DA83/3.3`) und `schemaLocation` des Wurzelelements auf DA84 umstellen.
+/// Namespace (`…/DA83/3.3`) und `schemaLocation` (samt Dateiname `GAEB_DA_XML_83_…xsd`) des
+/// Wurzelelements auf DA84 umstellen.
 fn retarget_namespaces<'a>(start: &BytesStart<'a>, source_dp: u8) -> BytesStart<'a> {
-    let from = format!("DA{source_dp}");
-    let to = format!("DA{}", Phase::X84.dp());
+    let target = Phase::X84.dp();
+    let (from, to) = (format!("DA{source_dp}"), format!("DA{target}"));
+    let (from_file, to_file) = (format!("_{source_dp}_"), format!("_{target}_"));
     let mut out = BytesStart::new(start.name().as_ref().to_string());
     for attr in start.attributes().flatten() {
         let key = attr.key.as_ref().to_string();
         let retarget =
             key == "xmlns" || key.starts_with("xmlns:") || key.ends_with("schemaLocation");
         let value = if retarget {
-            Cow::Owned(attr.value.replace(&from, &to))
+            Cow::Owned(attr.value.replace(&from, &to).replace(&from_file, &to_file))
         } else {
             attr.value
         };
@@ -241,9 +255,11 @@ fn retarget_namespaces<'a>(start: &BytesStart<'a>, source_dp: u8) -> BytesStart<
     out
 }
 
-/// Einheitspreis: mindestens 2, höchstens 3 Nachkommastellen.
+/// Einheitspreis: mindestens 2, höchstens 3 Nachkommastellen, kaufmännisch gerundet.
 fn format_up(value: Decimal) -> String {
-    let mut v = value.round_dp(3).normalize();
+    let mut v = value
+        .round_dp_with_strategy(3, lv_model::RoundingStrategy::MidpointAwayFromZero)
+        .normalize();
     if v.scale() < 2 {
         v.rescale(2);
     }
@@ -268,6 +284,9 @@ mod tests {
         assert_eq!(format_up(dec!(12)), "12.00");
         assert_eq!(format_up(dec!(12.345)), "12.345");
         assert_eq!(format_up(dec!(12.34567)), "12.346");
+        // Kaufmännisch wie in der D84, nicht Banker's Rounding (wäre 12.346 bzw. 0.00).
+        assert_eq!(format_up(dec!(12.3465)), "12.347");
+        assert_eq!(format_up(dec!(0.0005)), "0.001");
         assert_eq!(format_amount(dec!(37.035)), "37.04");
         assert_eq!(format_amount(dec!(5460)), "5460.00");
     }

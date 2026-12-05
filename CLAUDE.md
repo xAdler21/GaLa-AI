@@ -50,10 +50,17 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
   - `PUT /lvs/{id}/prices` (EP setzen, mit `revision`; veraltet → 409 `conflict`)
   - `GET /lvs/{id}/export/{x84|d84|xlsx}` (JSON mit Base64; X84 nur aus X8x, D84 nur aus D8x)
   - `GET /lvs/{id}/suggestions` (frühere EPs zu ähnlichen Kurztexten aus der Preis-Historie)
+  - `PUT /lvs/{id}/meta` (`LvMetaUpdate`: Name, Projekt, Status, Fälligkeit, Nachlass, Notizen, Angebotsnummer), `POST /lvs/{id}/duplicate` (`LvDuplicateRequest`, optional ohne Preise)
+  - `GET /prices/search?q=` (Preis-Historie durchsuchen, ab 3 Zeichen)
+  - `GET /customers`, `POST /customers`, `GET|PUT|DELETE /customers/{id}`; ebenso `/projects` und `/projects/{id}`. Löschen eines noch verwendeten Datensatzes → 409 `in_use`
+  - `GET /reminders`, `POST /reminders`, `PUT|DELETE /reminders/{id}` (Wiedervorlagen)
+  - `GET /dashboard` (Kennzahlen, fällige Angebote und Wiedervorlagen), `GET /users`
+  - `GET /company`, `PUT /company` (Firmendaten; nur Admins, sonst 403 `forbidden`)
   - `GET /updates/{target}/{arch}/{current_version}`
 - **Auth:** `Authorization: Bearer <token>`. In der DB liegt nur der SHA-256-Hash des Tokens.
 - **Wartungsmodus:** Alles außer `health`, `auth/*` und `updates/*` antwortet mit 503 und `ApiError { code: "maintenance" }`.
-- **Netzwerk:** Die App macht alle HTTP-Aufrufe im Rust-Teil (reqwest, Windows-Zertifikatsspeicher). Der Coordinator braucht deshalb kein CORS.
+- **Netzwerk:** Die App macht alle HTTP-Aufrufe im Rust-Teil (reqwest, Windows-Zertifikatsspeicher). Der Coordinator braucht deshalb kein CORS. Neue Routen ruft die Oberfläche über den allgemeinen Tauri-Command `api` (`method`, `path`, `body`) auf; er nimmt nur Pfade unter `/api/v1` an und hängt das Token an.
+- **Allgemeine Fehlercodes:** `forbidden` (403): Aktion nur für Admins. `in_use` (409): Kunde oder Projekt wird noch verwendet und lässt sich nicht löschen.
 
 ### Desktop-Updates (Tauri-Updater, dynamisches Format)
 - **Updater-Abfrage:** `GET /api/v1/updates/{target}/{arch}/{current_version}`.
@@ -70,6 +77,8 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
 - `maintenance` = `{"enabled": bool, "message": string|null, "since": rfc3339|null}`
 - `claude_access` = `{"enabled": bool, "changed_at": rfc3339|null, "changed_by": string|null}`. Standard ist `false`.
 - `bidder_name` = string: Bieter in Satz 04 der D84. Fehlt er, bleibt der Satz 04 der D83 stehen.
+- `min_client_version` = string (Versionsnummer, leer = keine Grenze): im Admin-Panel setzbar, steht in `GET /health`. Ältere Desktop-Apps erzwingen das Update.
+- `company` = jsonb mit den Feldern von `Company` (Firmendaten), gesetzt über `PUT /api/v1/company`. Unabhängig von `bidder_name`.
 
 Jede Änderung landet in `audit_log`.
 
@@ -78,13 +87,15 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 - **Schalter abfragen:** `GET http://gala-coordinator:8081/internal/claude-access` liefert `{"enabled": bool, "changed_at": ...}`.
 - **Schlüssel ausliefern:** sshd ruft per `AuthorizedKeysCommand` `/usr/local/lib/gala/claude-keys %u` auf (als `nobody`). Das Skript gibt `/etc/gala/claude_authorized_keys` nur aus, wenn `enabled` true ist.
 - **Coordinator nicht erreichbar:** Standard ist fail-closed. Das lässt sich pro VM in `/etc/gala/claude-access.conf` umstellen (`FAIL_MODE=open`).
-- **Sitzungen beenden:** Der Timer `gala-claude-reaper.timer` (alle 30 s) beendet laufende `claude`-Sitzungen, sobald der Schalter aus ist.
+- **Sitzungen beenden:** Der Timer `gala-claude-reaper.timer` (alle 30 s) beendet laufende `claude`-Sitzungen, sobald der Schalter sicher aus ist (`enabled: false`) oder der Coordinator bei fail-closed länger als 2 Minuten nicht erreichbar ist. Ein einzelner Netzfehler beendet nichts.
+- **Aktualisieren:** Die `update.sh` der VMs gleichen `claude-keys`, `claude-reaper`, deren Units und `docker-firewall.sh` bei jedem Update mit dem Repo ab (`deploy/common/sync-host.sh`, nur schon installierte Dateien).
 - **Admin-Zugang:** Der eigene Admin-Zugang des Betreibers ist davon nie betroffen.
 
 ### Server-Update aus dem Admin-Panel
 - **Anstoßen:** Der Coordinator (läuft nicht als root) schreibt `$GALA_STATE_DIR/update-request.json`:
   `{"requested_by", "requested_at", "ref", "maintenance": bool}`.
-- **Ausführen:** `gala-update.path` (systemd) startet `gala-update.service`. Der Dienst führt `deploy/coordinator/update.sh` als root aus und löscht die Anfrage. Das Skript lädt die Images des Commits (siehe „Images“) und wartet dabei, falls die CI sie noch baut.
+- **Ausführen:** `gala-update.path` (systemd) startet `gala-update.service`. Der Dienst führt `deploy/coordinator/update.sh` als root aus. Das Skript schreibt erst `running` und löscht dann die Anfrage. Es lädt die Images des Commits (siehe „Images“) und wartet dabei, falls die CI sie noch baut.
+- **Abbruch:** Bei Fehler, Signal oder unerwartetem Ende schreibt das Skript `failed` und räumt die Anfrage weg. Ein verwaistes `running` (hart beendeter Lauf) setzt der nächste Lauf auf `failed`.
 - **Status:** Das Skript schreibt `$GALA_STATE_DIR/update-status.json`:
   `{"state": "idle|running|succeeded|failed", "ref", "started_at", "finished_at", "message", "log_tail"}`.
 - **Wartungsmodus beenden:** `POST http://gala-coordinator:8081/internal/maintenance` mit Header `X-Gala-Internal-Token: $GALA_INTERNAL_TOKEN` und Body `{"enabled": false}`.
@@ -105,7 +116,9 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 |---|---|---|
 | `DATABASE_URL` | coordinator, worker | Postgres |
 | `GALA_BIND` / `GALA_INTERNAL_BIND` | coordinator | Standard `127.0.0.1:8080` / `0.0.0.0:8081` |
-| `GALA_PUBLIC_URL` | coordinator | z. B. `https://gala-coordinator`, für Download- und Update-URLs |
+| `GALA_PUBLIC_URL` | coordinator | z. B. `https://gala-coordinator`. Für die Update-URLs liefert sie nur das Schema (und den Rückfall); Host und Port kommen aus dem `Host`-Header der Anfrage |
+| `GALA_TRUSTED_PROXIES` | coordinator | Proxys, deren `X-Forwarded-For` zählt (Client-IP für Login-Sperre und Audit): CIDR-Liste, getrennt durch Komma oder Leerzeichen. Leer: Loopback und private Netze. Ein ungültiger Eintrag verhindert den Start |
+| `GALA_HEALTH_WAIT_S` | update.sh | Wartezeit auf den Health-Check nach dem Neustart, Standard 900 s |
 | `GALA_DATA_DIR` | coordinator, worker | Datei-Store (Releases, Seitenbilder, Exporte) |
 | `GALA_STATE_DIR` | coordinator, update.sh | Update-Anfrage und -Status |
 | `GALA_INTERNAL_TOKEN` | coordinator, update.sh | Schutz für schreibende `/internal`-Routen |
@@ -152,7 +165,7 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 - Vorschläge: `PriceSuggestion.ek`, Trigramm-Ähnlichkeit der Artikelbezeichnung zum Kurztext, Einheit nicht gefiltert (gleiche Einheit zuerst), je Position höchstens 5.
 
 ### Migrationen
-`crates/db/migrations/`, Nummernkreise siehe `crates/db/src/lib.rs`.
+`crates/db/migrations/`, Nummernkreise siehe `crates/db/src/lib.rs` (`0300`–`0399`: Kunden, Projekte, Wiedervorlagen).
 
 ## Konventionen
 

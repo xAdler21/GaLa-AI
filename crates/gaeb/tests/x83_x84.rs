@@ -130,12 +130,10 @@ fn x84_roundtrip_inserts_prices() {
     set_ep(&mut lv, "02.01.0020", dec!(1500));
 
     let export = write_x84(X83, &lv).unwrap();
-    assert_eq!(export.missing_prices, [oz("01.01.0030"), oz("01.01.0040")]);
-    assert!(
-        export
-            .xml
-            .contains("http://www.gaeb.de/GAEB_DA_XML/DA84/3.3")
-    );
+    assert_eq!(export.missing_prices, ["01.01.0030", "01.01.0040"]);
+    assert!(export.xml.contains(
+        r#"xsi:schemaLocation="http://www.gaeb.de/GAEB_DA_XML/DA84/3.3 GAEB_DA_XML_84_3.3_2021-05.xsd""#
+    ));
     assert!(
         !export.xml.contains("DA83"),
         "Namespace/schemaLocation nicht umgestellt"
@@ -199,6 +197,134 @@ fn imports_latin1_and_exports_utf8() {
             .xml
             .starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#)
     );
+}
+
+/// Kleine X83: Gliederung (`BoQBkdn`) und Inhalt von `BoQBody` frei.
+fn mini(bkdn: &str, body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<GAEB xmlns="http://www.gaeb.de/GAEB_DA_XML/DA83/3.3"><Award><DP>83</DP><BoQ><BoQInfo>{bkdn}</BoQInfo><BoQBody>{body}</BoQBody></BoQ></Award></GAEB>"#
+    )
+}
+
+const BKDN_224: &str = "<BoQBkdn><Type>BoQLevel</Type><Length>2</Length></BoQBkdn>\
+    <BoQBkdn><Type>BoQLevel</Type><Length>2</Length></BoQBkdn>\
+    <BoQBkdn><Type>Item</Type><Length>4</Length></BoQBkdn>";
+
+fn ozs(lv: &Lv) -> Vec<Option<String>> {
+    lv.positions()
+        .map(|p| p.oz.value.as_ref().map(ToString::to_string))
+        .collect()
+}
+
+#[test]
+fn alphanumeric_oz_and_long_index_are_priced_and_reported() {
+    let bkdn = "<BoQBkdn><Type>BoQLevel</Type><Length>1</Length><Num>No</Num></BoQBkdn>\
+        <BoQBkdn><Type>BoQLevel</Type><Length>2</Length><Num>Yes</Num></BoQBkdn>\
+        <BoQBkdn><Type>Item</Type><Length>4</Length><Num>Yes</Num></BoQBkdn>";
+    let xml = mini(
+        bkdn,
+        r#"<BoQCtgy RNoPart="A"><BoQBody><BoQCtgy RNoPart="1"><BoQBody><Itemlist>
+            <Item RNoPart="10"><Qty>2</Qty><QU>St</QU></Item>
+            <Item RNoPart="20" RNoIndex="12"><Qty>2</Qty><QU>St</QU></Item>
+            <Item RNoPart="30" RNoIndex="AB"><Qty>2</Qty><QU>St</QU></Item>
+            <Item RNoPart="4 0"><Qty>2</Qty><QU>St</QU></Item>
+        </Itemlist></BoQBody></BoQCtgy></BoQBody></BoQCtgy>"#,
+    );
+    let mut lv = read_xml(&xml).unwrap().lv;
+    assert_eq!(
+        ozs(&lv),
+        [
+            Some("A.01.0010".into()),
+            Some("A.01.0020.12".into()),
+            Some("A.01.0030AB".into()),
+            None
+        ]
+    );
+    set_ep(&mut lv, "A.01.0010", dec!(5));
+    let export = write_x84(&xml, &lv).unwrap();
+    assert!(export.xml.contains("<UP>5.00</UP><IT>10.00</IT>"));
+    // Auch die Position mit kaputter OZ fehlt (Rohtext), statt verschluckt zu werden.
+    assert_eq!(
+        export.missing_prices,
+        ["A.01.0020.12", "A.01.0030AB", "A.01.4 0"]
+    );
+}
+
+#[test]
+fn x84_drops_stale_totals() {
+    let xml = X83
+        .replacen(
+            "<Name>LV Freianlagen</Name>",
+            "<Name>LV Freianlagen</Name><Totals><Total>99999.00</Total></Totals>",
+            1,
+        )
+        .replacen(
+            "<LblTx><p><span>Pflasterarbeiten</span></p></LblTx>",
+            "<LblTx><p><span>Pflasterarbeiten</span></p></LblTx><Totals><Total>888.00</Total></Totals><Totals/>",
+            1,
+        );
+    let mut lv = read_xml(&xml).unwrap().lv;
+    set_ep(&mut lv, "01.01.0010", dec!(45.50));
+    let export = write_x84(&xml, &lv).unwrap();
+    assert!(!export.xml.contains("Totals"), "{}", export.xml);
+    assert!(!export.xml.contains("99999") && !export.xml.contains("888.00"));
+    assert!(export.xml.contains("<UP>45.50</UP><IT>5460.00</IT>"));
+}
+
+#[test]
+fn x84_keeps_namespace_prefix() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gaeb:GAEB xmlns:gaeb="http://www.gaeb.de/GAEB_DA_XML/DA83/3.3"><gaeb:Award><gaeb:DP>83</gaeb:DP><gaeb:BoQ><gaeb:BoQBody><gaeb:Itemlist><gaeb:Item RNoPart="1"><gaeb:Qty>2</gaeb:Qty><gaeb:QU>St</gaeb:QU></gaeb:Item></gaeb:Itemlist></gaeb:BoQBody></gaeb:BoQ></gaeb:Award></gaeb:GAEB>"#;
+    let mut lv = read_xml(xml).unwrap().lv;
+    set_ep(&mut lv, "1", dec!(12.5));
+    let out = write_x84(xml, &lv).unwrap().xml;
+    assert!(out.contains("<gaeb:QU>St</gaeb:QU><gaeb:UP>12.50</gaeb:UP><gaeb:IT>25.00</gaeb:IT>"));
+    assert!(out.contains("<gaeb:DP>84</gaeb:DP>"));
+    assert!(out.contains(r#"xmlns:gaeb="http://www.gaeb.de/GAEB_DA_XML/DA84/3.3""#));
+    assert_eq!(read_xml(&out).unwrap().phase, Phase::X84);
+}
+
+#[test]
+fn x84_inserts_prices_without_qu_and_after_markup_items() {
+    let xml = mini(
+        BKDN_224,
+        r#"<BoQCtgy RNoPart="01"><BoQBody><BoQCtgy RNoPart="01"><BoQBody><Itemlist>
+            <MarkupItem RNoPart="5"><Description><CompleteText/></Description></MarkupItem>
+            <Item RNoPart="10"><Qty>25</Qty><QU>m2</QU></Item>
+            <Item RNoPart="20"><Qty>1</Qty><Description><CompleteText/></Description></Item>
+            <Item RNoPart="30"><Qty>2</Qty></Item>
+        </Itemlist></BoQBody></BoQCtgy></BoQBody></BoQCtgy>"#,
+    );
+    let mut lv = read_xml(&xml).unwrap().lv;
+    set_ep(&mut lv, "01.01.0010", dec!(12.345));
+    set_ep(&mut lv, "01.01.0020", dec!(0.125));
+    set_ep(&mut lv, "01.01.0030", dec!(7));
+    let out = write_x84(&xml, &lv).unwrap();
+    assert!(out.missing_prices.is_empty());
+    let xml = out.xml;
+    // Zuschlagsposition zählt nicht als Item: Preise landen bei den richtigen Positionen.
+    assert!(xml.contains(
+        r#"<MarkupItem RNoPart="5"><Description><CompleteText/></Description></MarkupItem>"#
+    ));
+    // Halbe Cent kaufmännisch: 25 × 12,345 = 308,625 → 308,63; 1 × 0,125 → 0,13.
+    assert!(xml.contains("<QU>m2</QU><UP>12.345</UP><IT>308.63</IT>"));
+    assert!(xml.contains("<Qty>1</Qty><UP>0.125</UP><IT>0.13</IT><Description>"));
+    assert!(xml.contains("<Qty>2</Qty><UP>7.00</UP><IT>14.00</IT></Item>"));
+}
+
+#[test]
+fn reads_german_decimal_and_empty_provis() {
+    let xml = mini(
+        BKDN_224,
+        r#"<Itemlist><Item RNoPart="10"><Provis/><Qty>1.250,000</Qty><QU>m</QU></Item></Itemlist>"#,
+    );
+    let lv = read_xml(&xml).unwrap().lv;
+    let p = lv.positions().next().unwrap();
+    assert_eq!(p.menge.value, Some(dec!(1250)));
+    assert!(p.menge.issues.is_empty());
+    // Leeres <Provis/>: Bedarfsposition ohne Gesamtbetrag (nur „WithTotal“ zählt mit).
+    assert_eq!(p.art, PositionsArt::Bedarf);
 }
 
 #[test]

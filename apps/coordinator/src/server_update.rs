@@ -55,19 +55,36 @@ impl UpdateStatus {
     }
 }
 
-/// Liest den Status; fehlt die Datei oder ist sie unlesbar, gilt `idle`.
+/// Länger darf ein Update nicht laufen (gala-update.service: TimeoutStartSec=3600). Steht dann
+/// noch `running`, wurde update.sh hart beendet (Stromausfall, SIGKILL), ohne `failed` zu schreiben.
+const STALE_AFTER: chrono::Duration = chrono::Duration::hours(2);
+
+/// Liest den Status; fehlt die Datei oder ist sie unlesbar, gilt `idle`. Ein veraltetes
+/// `running` gilt als `failed`, sonst wären Updates für immer gesperrt.
 pub fn read_status(state_dir: &Path) -> UpdateStatus {
     let idle = || UpdateStatus {
         state: "idle".into(),
         ..UpdateStatus::default()
     };
-    match std::fs::read(state_dir.join(STATUS_FILE)) {
+    let mut s = match std::fs::read(state_dir.join(STATUS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "update-status.json unlesbar");
             idle()
         }),
         Err(_) => idle(),
+    };
+    let started = s
+        .started_at
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    if s.is_running() && started.is_some_and(|t| Utc::now() - t.to_utc() > STALE_AFTER) {
+        s.state = "failed".into();
+        s.message = Some(
+            "Abgebrochen: Der Status stand über 2 Stunden auf „läuft“ (Neustart während des Updates?)."
+                .into(),
+        );
     }
+    s
 }
 
 pub fn request_pending(state_dir: &Path) -> bool {
@@ -204,6 +221,32 @@ mod tests {
         let s = read_status(&d);
         assert!(s.is_running());
         assert_eq!(s.log_text(), "a\nb");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_running_status_counts_as_failed() {
+        let d = tmpdir("stale");
+        let status = |started: chrono::DateTime<Utc>| {
+            std::fs::write(
+                d.join(STATUS_FILE),
+                format!(
+                    r#"{{"state":"running","started_at":"{}"}}"#,
+                    started.format("%Y-%m-%dT%H:%M:%SZ")
+                ),
+            )
+            .unwrap();
+        };
+        status(Utc::now() - chrono::Duration::minutes(10));
+        assert_eq!(
+            write_request(&d, "a", "main", true),
+            Err(RequestError::Running)
+        );
+        status(Utc::now() - chrono::Duration::hours(3));
+        let s = read_status(&d);
+        assert_eq!(s.state, "failed");
+        assert!(s.message.unwrap().contains("Abgebrochen"));
+        assert!(write_request(&d, "a", "main", true).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 

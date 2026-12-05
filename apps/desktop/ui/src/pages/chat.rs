@@ -7,7 +7,7 @@ use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::state::{ChatEntry, ChatState, Ctx};
+use crate::state::{ChatEntry, ChatState, Ctx, next_id};
 use crate::tauri;
 
 const MSG_NOT_IMPLEMENTED: &str = "Der Dokumenten-Chatbot ist noch nicht eingerichtet.";
@@ -44,7 +44,7 @@ fn listen_once(ctx: Ctx) {
     tauri::on_chat_event(move |id, event| {
         let Some(entry) = ctx
             .chat
-            .with_untracked(|c| c.iter().find(|e| e.id as u32 == id).cloned())
+            .with_untracked(|c| c.iter().find(|e| e.id == id).cloned())
         else {
             return;
         };
@@ -65,15 +65,14 @@ fn ask(ctx: Ctx, question: String) {
     listen_once(ctx);
     let hist = history(ctx);
     let entry = ChatEntry {
-        id: ctx
-            .chat
-            .with_untracked(|c| c.last().map_or(0, |e| e.id + 1)),
+        // Nie wiederverwendet: späte Ereignisse einer alten Frage landen sonst in einer neuen.
+        id: next_id() as u32,
         question: question.clone(),
         state: ArcRwSignal::new(pending()),
     };
     ctx.chat.update(|c| c.push(entry.clone()));
     spawn_local(async move {
-        let state = match tauri::chat_stream(entry.id as u32, &question, &hist).await {
+        let state = match tauri::chat_stream(entry.id, &question, &hist).await {
             Ok(r) => ChatState::Done(r),
             Err(e) => {
                 ctx.handle_error(&e);

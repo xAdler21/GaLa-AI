@@ -23,6 +23,22 @@ pub enum PdfError {
     },
 }
 
+/// Höchstzahl der Pixel beim Rendern (~40 MP, als RGB ca. 120 MB). Größere Seiten (Pläne in
+/// A0 hätten mit 300 dpi ~140 MP) werden mit entsprechend geringerer Auflösung gerendert.
+pub const MAX_RENDER_PIXELS: f32 = 40_000_000.0;
+
+/// Auflösung für eine Seite von `width_pt` × `height_pt`: `dpi`, aber gesenkt, falls das Bild
+/// sonst mehr als [`MAX_RENDER_PIXELS`] hätte.
+pub fn capped_dpi(width_pt: f32, height_pt: f32, dpi: u32) -> u32 {
+    let full = (width_pt / 72.0 * dpi as f32) * (height_pt / 72.0 * dpi as f32);
+    if full <= MAX_RENDER_PIXELS {
+        return dpi;
+    }
+    (dpi as f32 * (MAX_RENDER_PIXELS / full).sqrt())
+        .floor()
+        .max(1.0) as u32
+}
+
 /// Prozessweite PDFium-Instanz.
 pub struct PdfEngine {
     pdfium: Pdfium,
@@ -112,13 +128,15 @@ impl<'a> PdfDoc<'a> {
         Ok((page, stats))
     }
 
-    /// Rendert eine Seite in der gewünschten Auflösung (300 dpi für OCR).
+    /// Rendert eine Seite in der gewünschten Auflösung (300 dpi für OCR), bei sehr großen
+    /// Seiten mit der gesenkten Auflösung aus [`capped_dpi`].
     pub fn render(&self, index: u32, dpi: u32) -> Result<RgbImage, PdfError> {
         let page_err = |source| PdfError::Page {
             page: index,
             source,
         };
         let page = self.page(index)?;
+        let dpi = capped_dpi(page.width().value, page.height().value, dpi);
         let width_px = (page.width().value / 72.0 * dpi as f32).round() as Pixels;
         let config = PdfRenderConfig::new().set_target_width(width_px);
         let image = page
@@ -142,5 +160,26 @@ fn is_bold_weight(weight: PdfFontWeight) -> bool {
         | PdfFontWeight::Weight900 => true,
         PdfFontWeight::Custom(w) => w >= 600,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_resolution_is_capped_for_large_pages() {
+        // A4 mit 300 dpi: ~8,7 MP, bleibt.
+        assert_eq!(capped_dpi(595.0, 842.0, 300), 300);
+        // A0 (2384 × 3370 pt) mit 300 dpi wären ~140 MP.
+        let dpi = capped_dpi(2384.0, 3370.0, 300);
+        assert!(dpi < 300);
+        let px = (2384.0 / 72.0 * dpi as f32) * (3370.0 / 72.0 * dpi as f32);
+        assert!(
+            px <= MAX_RENDER_PIXELS && px > MAX_RENDER_PIXELS * 0.95,
+            "{px}"
+        );
+        // Unsinnig große Seite: mindestens 1 dpi, kein Überlauf.
+        assert_eq!(capped_dpi(1.0e9, 1.0e9, 300), 1);
     }
 }

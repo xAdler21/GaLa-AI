@@ -54,7 +54,7 @@ fn js_err(v: JsValue) -> ApiError {
     }
 }
 
-async fn call<A: Serialize, R: DeserializeOwned>(cmd: &str, args: &A) -> Res<R> {
+pub(crate) async fn call<A: Serialize, R: DeserializeOwned>(cmd: &str, args: &A) -> Res<R> {
     let ser = serde_wasm_bindgen::Serializer::json_compatible();
     let args = args.serialize(&ser).map_err(|e| ApiError {
         code: "internal".into(),
@@ -204,6 +204,7 @@ struct IdArg<'a> {
 struct ImportArgs<'a> {
     file_name: &'a str,
     data: &'a [u8],
+    project_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -228,8 +229,22 @@ pub async fn lv_list() -> Res<Vec<LvSummary>> {
     call("lv_list", &NoArgs {}).await
 }
 
-pub async fn lv_import(file_name: &str, data: &[u8]) -> Res<LvDetail> {
-    call("lv_import", &ImportArgs { file_name, data }).await
+/// Importiert eine GAEB-Datei, optional gleich in ein Projekt.
+pub async fn lv_import(
+    file_name: &str,
+    data: &[u8],
+    project_id: Option<uuid::Uuid>,
+) -> Res<LvDetail> {
+    let project_id = project_id.map(|p| p.to_string());
+    call(
+        "lv_import",
+        &ImportArgs {
+            file_name,
+            data,
+            project_id,
+        },
+    )
+    .await
 }
 
 pub async fn lv_get(id: &str) -> Res<LvDetail> {

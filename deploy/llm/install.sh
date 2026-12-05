@@ -76,7 +76,9 @@ fi
 if [ "$START" -eq 1 ]; then
   # shellcheck source=/dev/null
   model=$(. "$GALA_ETC/llm.env" && printf '%s' "${LLM_MODEL:-}")
-  if [ -f "/srv/gala/models/$model" ]; then
+  if [ "$model" = none ]; then
+    log "LLM_MODEL=none: kein Modell gewählt, Stack nicht gestartet."
+  elif [ -f "/srv/gala/models/$model" ]; then
     log "llama-server starten"
     dc llm up -d
   else

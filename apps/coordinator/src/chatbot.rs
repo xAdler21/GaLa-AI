@@ -91,9 +91,11 @@ impl ChatActivity {
                 .is_some_and(|t| t.elapsed() < quiet)
     }
 
-    /// Wartet, bis ein neuer Chat beginnt.
-    pub async fn started(&self) {
-        self.0.started.notified().await;
+    /// Future, das fertig wird, sobald ein neuer Chat beginnt. Es zählt jeden Chat-Start ab
+    /// seiner Erzeugung (nicht erst ab dem ersten Poll): vor einer `busy()`-Prüfung erzeugen,
+    /// sonst geht ein Start dazwischen verloren.
+    pub fn started(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.started.notified()
     }
 }
 
@@ -434,5 +436,18 @@ mod tests {
         drop(g);
         assert!(a.busy(Duration::from_secs(60)), "kurz nach dem Chat");
         assert!(!a.busy(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn chat_start_before_first_poll_is_not_lost() {
+        let a = ChatActivity::default();
+        let started = a.started();
+        // Chat beginnt zwischen Erzeugen und erstem Poll (z. B. während der DB-Abfrage im EK-Scan).
+        let _g = a.begin();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), started)
+                .await
+                .is_ok()
+        );
     }
 }

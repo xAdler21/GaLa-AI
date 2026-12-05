@@ -1,5 +1,6 @@
 //! Gemeinsame Schleife aller Rollen: Aufgabe holen, bearbeiten, Lease verlängern, abschließen.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,12 +13,41 @@ use tokio_util::sync::CancellationToken;
 const POLL: Duration = Duration::from_secs(3);
 /// Wartezeit nach einem Datenbankfehler beim Holen.
 const DB_ERROR_WAIT: Duration = Duration::from_secs(10);
+/// Abstand der Prüfungen, ob das Netzlaufwerk wieder da ist.
+const ARCHIVE_WAIT: Duration = Duration::from_secs(30);
+
+/// Höchstdauer einer Aufgabe. Hängt sie länger (z. B. in PDFium oder der OCR, die sich nicht
+/// abbrechen lassen), beendet sich der Prozess und Docker startet ihn neu.
+fn task_timeout(kind: TaskKind) -> Duration {
+    Duration::from_secs(60)
+        * match kind {
+            TaskKind::Extract => 60,
+            TaskKind::OcrPage => 30,
+            // Fortschritt bleibt gespeichert: ein neuer Versuch bettet nur den Rest ein.
+            TaskKind::Embed => 120,
+        }
+}
 
 /// Gemeinsamer Zustand der Aufgabenbearbeitung.
 pub struct Ctx {
     pub pool: PgPool,
     pub name: String,
     pub queue: QueueConfig,
+    /// Wurzel des Netzlaufwerks: Scheitert eine Aufgabe, während es fehlt, zählt der Versuch nicht.
+    pub archive_root: PathBuf,
+}
+
+/// Netzlaufwerk eingebunden und nicht leer (ein leerer Einhängepunkt heißt: nicht eingebunden).
+pub fn archive_mounted(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Wie [`archive_mounted`], blockierende Dateizugriffe (CIFS) außerhalb der Laufzeit.
+async fn archive_available(root: &Path) -> bool {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || archive_mounted(&root))
+        .await
+        .unwrap_or(false)
 }
 
 /// Bearbeitet Aufgaben bestimmter Arten.
@@ -97,6 +127,7 @@ async fn process<H: Handler>(
     });
     let mut beat = tokio::time::interval((ctx.queue.lease / 3).max(Duration::from_secs(1)));
     beat.tick().await;
+    let deadline = tokio::time::Instant::now() + task_timeout(task.kind);
     let mut announced_stop = false;
     let outcome = loop {
         tokio::select! {
@@ -104,9 +135,24 @@ async fn process<H: Handler>(
             _ = beat.tick() => {
                 match store::heartbeat(&ctx.pool, task.id, &ctx.name, &ctx.queue).await {
                     Ok(true) => {}
-                    Ok(false) => tracing::warn!(task = task.id, "Lease verloren, Aufgabe gehört nicht mehr diesem Worker"),
+                    Ok(false) => {
+                        // Neu vergeben, als gescheitert markiert oder das Dokument hat sich
+                        // geändert: das Ergebnis würde nur Neueres überschreiben.
+                        tracing::warn!(task = task.id, "Lease verloren, Aufgabe wird abgebrochen");
+                        handle.abort();
+                        return;
+                    }
                     Err(err) => tracing::warn!(task = task.id, %err, "Heartbeat fehlgeschlagen"),
                 }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                let message = format!(
+                    "Zeitlimit von {} min überschritten",
+                    task_timeout(task.kind).as_secs() / 60
+                );
+                tracing::error!(task = task.id, "{message}, Worker beendet sich (Docker startet ihn neu)");
+                settle_failure(ctx, &task, &message).await;
+                std::process::exit(1);
             }
             () = stop.cancelled(), if !announced_stop => {
                 announced_stop = true;
@@ -121,7 +167,7 @@ async fn process<H: Handler>(
     };
     match result {
         Ok(()) => {
-            if let Err(err) = store::complete(&ctx.pool, task.id).await {
+            if let Err(err) = store::complete(&ctx.pool, task.id, &ctx.name).await {
                 tracing::error!(task = task.id, %err, "Aufgabe konnte nicht abgeschlossen werden");
             }
             tracing::info!(
@@ -129,52 +175,77 @@ async fn process<H: Handler>(
                 dauer_ms = started.elapsed().as_millis() as u64,
                 "Aufgabe fertig"
             );
+            finalize(ctx, task.document_id).await;
         }
         Err(err) => {
             let message = format!("{err:#}");
-            tracing::warn!(task = task.id, fehler = %message, "Aufgabe fehlgeschlagen");
-            match store::fail(&ctx.pool, &task, &message, &ctx.queue).await {
-                Ok(true) => on_permanent_failure(ctx, &task, &message).await,
-                Ok(false) => return,
-                Err(e) => {
-                    tracing::error!(task = task.id, err = %e, "Fehler konnte nicht gespeichert werden");
-                    return;
+            if !archive_available(&ctx.archive_root).await {
+                // NAS weg: kein Versuch verbrauchen, sonst scheitert in Minuten alles endgültig.
+                tracing::warn!(task = task.id, fehler = %message,
+                    "Aufgabe fehlgeschlagen, Netzlaufwerk nicht erreichbar: zurückgestellt");
+                if let Err(e) =
+                    store::release(&ctx.pool, &task, &ctx.name, &message, ARCHIVE_WAIT).await
+                {
+                    tracing::error!(task = task.id, err = %e, "Aufgabe konnte nicht zurückgestellt werden");
                 }
+                wait_for_archive(ctx, stop).await;
+                return;
             }
-        }
-    }
-    match store::finalize_if_idle(&ctx.pool, task.document_id).await {
-        // Erst jetzt liegt der ganze Text vor (auch OCR-Seiten): Preise aus PDF-Angeboten.
-        Ok(true) => match store::refresh_pdf_prices(&ctx.pool, task.document_id).await {
-            Ok(0) => {}
-            Ok(n) => {
-                tracing::info!(dokument = %task.document_id, preise = n, "PDF-Preise in die Historie übernommen")
-            }
-            Err(err) => {
-                tracing::warn!(dokument = %task.document_id, %err, "PDF-Preise nicht auslesbar")
-            }
-        },
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(dokument = %task.document_id, %err, "Dokument konnte nicht finalisiert werden");
+            tracing::warn!(task = task.id, fehler = %message, "Aufgabe fehlgeschlagen");
+            settle_failure(ctx, &task, &message).await;
         }
     }
 }
 
-/// Endgültig gescheitert: `extract` setzt das Dokument auf `failed`, andere Arten hängen nur
-/// eine Notiz an, damit das Dokument nicht ewig in `extracting` bleibt.
-async fn on_permanent_failure(ctx: &Ctx, task: &Task, message: &str) {
-    let res = match task.kind {
-        TaskKind::Extract => store::set_failed(&ctx.pool, task.document_id, message).await,
-        kind => {
-            let note = match task.page {
-                Some(p) => format!("{} Seite {p}: {message}", kind.as_str()),
-                None => format!("{}: {message}", kind.as_str()),
-            };
-            store::note_error(&ctx.pool, task.document_id, &note).await
+/// Fehler speichern; bei endgültigem Scheitern Dokument markieren und fertigstellen.
+async fn settle_failure(ctx: &Ctx, task: &Task, message: &str) {
+    match store::fail(&ctx.pool, task, &ctx.name, message, &ctx.queue).await {
+        Ok(true) => {
+            if let Err(err) = store::record_failure(&ctx.pool, task, message).await {
+                tracing::error!(dokument = %task.document_id, %err, "Fehlernotiz konnte nicht gespeichert werden");
+            }
+            finalize(ctx, task.document_id).await;
         }
-    };
-    if let Err(err) = res {
-        tracing::error!(dokument = %task.document_id, %err, "Fehlernotiz konnte nicht gespeichert werden");
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(task = task.id, err = %e, "Fehler konnte nicht gespeichert werden");
+        }
+    }
+}
+
+async fn finalize(ctx: &Ctx, document_id: uuid::Uuid) {
+    match store::finalize_document(&ctx.pool, document_id).await {
+        Ok(Some(n)) if n > 0 => {
+            tracing::info!(dokument = %document_id, preise = n, "PDF-Preise in die Historie übernommen")
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(dokument = %document_id, %err, "Dokument konnte nicht finalisiert werden");
+        }
+    }
+}
+
+/// Pausiert die Schleife, bis das Netzlaufwerk wieder eingebunden ist (oder beendet wird).
+async fn wait_for_archive(ctx: &Ctx, stop: &CancellationToken) {
+    while !stop.is_cancelled() {
+        sleep_or_stop(ARCHIVE_WAIT, stop).await;
+        if archive_available(&ctx.archive_root).await {
+            tracing::info!("Netzlaufwerk wieder erreichbar, Aufgaben laufen weiter");
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_must_exist_and_not_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!archive_mounted(&dir.path().join("fehlt")));
+        assert!(!archive_mounted(dir.path()));
+        std::fs::write(dir.path().join("a.pdf"), b"x").unwrap();
+        assert!(archive_mounted(dir.path()));
     }
 }

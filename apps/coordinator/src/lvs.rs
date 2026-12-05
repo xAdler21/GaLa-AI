@@ -1,22 +1,23 @@
 //! Angebote: LV importieren, Einheitspreise setzen, Abgabe (X84/D84) und Excel exportieren.
 
 use api_types::client::{
-    EkRef, ExportFormat, LvDetail, LvExport, LvImportRequest, LvSummary, PriceRef, PriceSuggestion,
-    PriceUpdateRequest,
+    EkRef, ExportFormat, LvDetail, LvDuplicateRequest, LvExport, LvImportRequest, LvMetaUpdate,
+    LvStatus, LvSummary, PriceRef, PriceSearch, PriceSuggestion, PriceUpdateRequest, ProjectRef,
 };
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use db::lvs::{LvFull, LvRow, LvStats, NewLv};
-use lv_model::{Decimal, Field, Lv, LvSource, Position, Unit};
+use db::lvs::{LvFilter, LvFull, LvMeta, LvRow, LvStats, NewLv};
+use lv_model::{Decimal, Field, Lv, LvSource, Position, RoundingStrategy, Unit};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::AuthUser;
 use crate::error::ApiErr;
+use crate::extract::{self, ApiJson, ApiPath, ApiQuery};
 use crate::state::AppState;
 
 /// Größte LV-Datei; GAEB-Dateien sind selten größer als ein paar MB.
@@ -36,8 +37,11 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/lvs/{id}", get(detail).delete(remove))
         .route("/api/v1/lvs/{id}/prices", put(set_prices))
+        .route("/api/v1/lvs/{id}/meta", put(set_meta))
+        .route("/api/v1/lvs/{id}/duplicate", post(duplicate))
         .route("/api/v1/lvs/{id}/export/{format}", get(export))
         .route("/api/v1/lvs/{id}/suggestions", get(suggestions))
+        .route("/api/v1/prices/search", get(price_search))
 }
 
 fn stats(lv: &Lv) -> LvStats {
@@ -55,7 +59,16 @@ fn stats(lv: &Lv) -> LvStats {
     }
 }
 
-fn summary(r: LvRow) -> LvSummary {
+pub fn summary(r: LvRow) -> LvSummary {
+    let project = match (r.project_id, r.project_nr, r.project_name) {
+        (Some(id), Some(nr), Some(name)) => Some(ProjectRef {
+            id,
+            nr,
+            name,
+            customer_name: r.customer_name,
+        }),
+        _ => None,
+    };
     LvSummary {
         id: r.id,
         name: r.name,
@@ -68,6 +81,13 @@ fn summary(r: LvRow) -> LvSummary {
         created_by: r.created_by,
         created_at: r.created_at,
         updated_at: r.updated_at,
+        status: LvStatus::parse(&r.status).unwrap_or_default(),
+        offer_nr: r.offer_nr,
+        project,
+        due_at: r.due_at,
+        submitted_at: r.submitted_at,
+        discount_pct: r.discount_pct.parse().unwrap_or_default(),
+        notes: r.notes,
     }
 }
 
@@ -111,16 +131,15 @@ async fn list(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> Result<Json<Vec<LvSummary>>, ApiErr> {
-    let rows = db::lvs::list(&state.db).await?;
+    let rows = db::lvs::list(&state.db, &LvFilter::default()).await?;
     Ok(Json(rows.into_iter().map(summary).collect()))
 }
 
 async fn import(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    payload: Result<Json<LvImportRequest>, JsonRejection>,
+    ApiJson(req): ApiJson<LvImportRequest>,
 ) -> Result<Json<LvDetail>, ApiErr> {
-    let Json(req) = payload.map_err(|e| ApiErr::bad_request(format!("Ungültige Anfrage: {e}")))?;
     let bytes = B64
         .decode(req.data_base64.trim())
         .map_err(|_| ApiErr::bad_request("Dateiinhalt ist kein gültiges Base64"))?;
@@ -130,8 +149,15 @@ async fn import(
             MAX_FILE / 1024 / 1024
         )));
     }
-    let file_name = req.file_name.trim().to_string();
-    let imp = gaeb::import(&bytes).map_err(|e| {
+    let file_name = extract::line("Dateiname", &req.file_name, 255)?;
+    // Das Parsen großer Dateien blockiert sonst den Executor.
+    let (bytes, imp) = tokio::task::spawn_blocking(move || {
+        let imp = gaeb::import(&bytes);
+        (bytes, imp)
+    })
+    .await
+    .map_err(|_| ApiErr::internal())?;
+    let imp = imp.map_err(|e| {
         ApiErr::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_file",
@@ -158,9 +184,11 @@ async fn import(
             warnings: serde_json::json!(imp.warnings),
             stats: stats(&lv),
             created_by: user.user_id,
+            project_id: req.project_id,
         },
     )
-    .await?;
+    .await
+    .map_err(project_missing)?;
     db::audit::record(
         &state.db,
         Some(user.user_id),
@@ -172,17 +200,30 @@ async fn import(
     Ok(Json(detail_of(full, lv)))
 }
 
+/// Unbekanntes Projekt: Fremdschlüssel verletzt.
+fn project_missing(e: db::SqlxError) -> ApiErr {
+    if db::is_fk_violation(&e) {
+        ApiErr::bad_request("Projekt nicht gefunden")
+    } else {
+        e.into()
+    }
+}
+
 async fn detail(
     State(state): State<AppState>,
     _user: AuthUser,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<LvDetail>, ApiErr> {
     let full = load(&state, id).await?;
     let lv = parse_lv(&full)?;
     Ok(Json(detail_of(full, lv)))
 }
 
-/// Setzt EP und rechnet GP = Menge × EP neu; ohne Menge ist der GP der EP (wie im X84/D84).
+/// Größter Einheitspreis; schützt die festen Feldbreiten der Abgabe vor Unsinn.
+const MAX_EP: i64 = 100_000_000;
+
+/// Setzt EP (kaufmännisch auf 3 Stellen gerundet) und rechnet GP = Menge × EP neu; ohne Menge
+/// ist der GP der EP (wie im X84/D84).
 fn apply_prices(lv: &mut Lv, req: &PriceUpdateRequest) -> Result<(), ApiErr> {
     for entry in &req.prices {
         if entry.ep.is_some_and(|ep| ep < Decimal::ZERO) {
@@ -191,13 +232,33 @@ fn apply_prices(lv: &mut Lv, req: &PriceUpdateRequest) -> Result<(), ApiErr> {
                 entry.oz
             )));
         }
+        if entry.ep.is_some_and(|ep| ep >= Decimal::from(MAX_EP)) {
+            return Err(ApiErr::bad_request(format!(
+                "Preis bei {} ist unrealistisch hoch",
+                entry.oz
+            )));
+        }
+        let ep = entry
+            .ep
+            .map(|ep| ep.round_dp_with_strategy(3, RoundingStrategy::MidpointAwayFromZero));
         let p = lv
             .position_mut(&entry.oz)
             .ok_or_else(|| ApiErr::bad_request(format!("Position {} gibt es nicht", entry.oz)))?;
-        match entry.ep {
+        match ep {
             Some(ep) => {
+                let old = (p.ep.value, p.gp.value);
                 p.ep = Field::certain(ep);
-                p.gp = Field::certain(p.computed_gp().unwrap_or(ep));
+                let gp = p.computed_gp().unwrap_or_else(|| match old {
+                    // D84-Vorlage (nur Satz 23, Menge steckt implizit in GP/EP): GP im
+                    // Verhältnis neu/alt EP mitziehen. Sonst Pauschale: GP = EP.
+                    // shortcut: wird der EP geleert, ist die implizite Menge weg; danach GP = EP.
+                    (Some(old_ep), Some(old_gp)) if !old_ep.is_zero() && old_gp != old_ep => {
+                        (old_gp * ep / old_ep)
+                            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+                    }
+                    _ => ep,
+                });
+                p.gp = Field::certain(gp);
             }
             None => {
                 p.ep = Field::absent();
@@ -211,10 +272,9 @@ fn apply_prices(lv: &mut Lv, req: &PriceUpdateRequest) -> Result<(), ApiErr> {
 async fn set_prices(
     State(state): State<AppState>,
     _user: AuthUser,
-    Path(id): Path<Uuid>,
-    payload: Result<Json<PriceUpdateRequest>, JsonRejection>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PriceUpdateRequest>,
 ) -> Result<Json<LvDetail>, ApiErr> {
-    let Json(req) = payload.map_err(|e| ApiErr::bad_request(format!("Ungültige Anfrage: {e}")))?;
     let full = load(&state, id).await?;
     if full.row.revision != req.revision {
         return Err(conflict());
@@ -222,10 +282,158 @@ async fn set_prices(
     let mut lv = parse_lv(&full)?;
     apply_prices(&mut lv, &req)?;
     let lv_json = serde_json::to_value(&lv).map_err(|_| ApiErr::internal())?;
-    db::lvs::update(&state.db, id, req.revision, lv_json, stats(&lv))
+    let revision = db::lvs::update(&state.db, id, req.revision, lv_json, stats(&lv))
         .await?
         .ok_or_else(conflict)?;
+    // Revision und Inhalt müssen zusammenpassen: speichert jemand anderes zwischen Update und
+    // Neuladen, gilt dessen Stand samt seiner Revision.
     let full = load(&state, id).await?;
+    let lv = if full.row.revision == revision {
+        lv
+    } else {
+        parse_lv(&full)?
+    };
+    Ok(Json(detail_of(full, lv)))
+}
+
+/// Stufen, ab denen ein Angebot eine Angebotsnummer braucht.
+fn needs_offer_nr(status: LvStatus) -> bool {
+    matches!(status, LvStatus::Abgegeben | LvStatus::Beauftragt)
+}
+
+/// Neuer Projektstatus, wenn ein Angebot den Status wechselt: (von, nach).
+fn project_advance(status: LvStatus) -> Option<(&'static [&'static str], &'static str)> {
+    match status {
+        LvStatus::Abgegeben => Some((&["anfrage"], "angebot")),
+        LvStatus::Beauftragt => Some((&["anfrage", "angebot"], "auftrag")),
+        _ => None,
+    }
+}
+
+fn meta_of(req: &LvMetaUpdate) -> Result<LvMeta, ApiErr> {
+    // Erst runden, dann prüfen: 99,995 würde sonst zu 100,00 und am DB-CHECK scheitern.
+    let discount = req
+        .discount_pct
+        .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+        .normalize();
+    if discount < Decimal::ZERO || discount >= Decimal::ONE_HUNDRED {
+        return Err(ApiErr::bad_request(
+            "Nachlass muss zwischen 0 und unter 100 % liegen",
+        ));
+    }
+    Ok(LvMeta {
+        name: extract::required("Bezeichnung", &req.name, 200)?,
+        project_id: req.project_id,
+        status: req.status.as_str().to_string(),
+        due_at: req.due_at,
+        discount_pct: discount.to_string(),
+        notes: extract::multiline("Notizen", &req.notes, 10_000)?,
+    })
+}
+
+async fn set_meta(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<LvMetaUpdate>,
+) -> Result<Json<LvSummary>, ApiErr> {
+    let meta = meta_of(&req)?;
+    let before = db::lvs::get_row(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiErr::not_found("LV nicht gefunden"))?;
+    if !db::lvs::update_meta(&state.db, id, &meta)
+        .await
+        .map_err(project_missing)?
+    {
+        return Err(ApiErr::not_found("LV nicht gefunden"));
+    }
+    if req.assign_offer_nr || needs_offer_nr(req.status) {
+        db::lvs::assign_offer_nr(&state.db, id).await?;
+    }
+    let status_changed = before.status != meta.status;
+    if status_changed
+        && let (Some(project), Some((from, to))) = (req.project_id, project_advance(req.status))
+    {
+        db::projects::advance_status(&state.db, project, from, to).await?;
+    }
+    db::audit::record(
+        &state.db,
+        Some(user.user_id),
+        "lv.meta",
+        serde_json::json!({
+            "id": id,
+            "status": meta.status,
+            "status_before": before.status,
+            "project_id": meta.project_id,
+            "discount_pct": meta.discount_pct,
+        }),
+    )
+    .await;
+    let row = db::lvs::get_row(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiErr::not_found("LV nicht gefunden"))?;
+    Ok(Json(summary(row)))
+}
+
+async fn duplicate(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<LvDuplicateRequest>,
+) -> Result<Json<LvDetail>, ApiErr> {
+    let full = load(&state, id).await?;
+    let mut lv = parse_lv(&full)?;
+    if req.without_prices {
+        for p in lv.positions_mut() {
+            p.ep = Field::absent();
+            p.gp = Field::absent();
+        }
+    }
+    let requested = extract::line("Bezeichnung", req.name.as_deref().unwrap_or(""), 200)?;
+    let name = if requested.is_empty() {
+        let base: String = full.row.name.chars().take(190).collect();
+        format!("{base} (Kopie)")
+    } else {
+        requested
+    };
+    let lv_json = serde_json::to_value(&lv).map_err(|_| ApiErr::internal())?;
+    let new_id = db::lvs::insert(
+        &state.db,
+        NewLv {
+            name: &name,
+            format: &full.row.format,
+            file_name: &full.row.file_name,
+            original: &full.original,
+            lv: lv_json,
+            warnings: full.warnings.clone(),
+            stats: stats(&lv),
+            created_by: user.user_id,
+            project_id: full.row.project_id,
+        },
+    )
+    .await?;
+    // Nachlass und Notizen übernehmen, Status/Termin/Nummer nicht (neuer Entwurf).
+    db::lvs::update_meta(
+        &state.db,
+        new_id,
+        &LvMeta {
+            name: name.clone(),
+            project_id: full.row.project_id,
+            status: LvStatus::Entwurf.as_str().to_string(),
+            due_at: None,
+            discount_pct: full.row.discount_pct.clone(),
+            notes: full.row.notes.clone(),
+        },
+    )
+    .await?;
+    db::audit::record(
+        &state.db,
+        Some(user.user_id),
+        "lv.duplicate",
+        serde_json::json!({ "id": new_id, "from": id, "without_prices": req.without_prices }),
+    )
+    .await;
+    let full = load(&state, new_id).await?;
     Ok(Json(detail_of(full, lv)))
 }
 
@@ -240,7 +448,7 @@ fn conflict() -> ApiErr {
 async fn remove(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiErr> {
     if !db::lvs::delete(&state.db, id).await? {
         return Err(ApiErr::not_found("LV nicht gefunden"));
@@ -334,6 +542,19 @@ fn group_hits(positions: &[&Position], hits: Vec<db::prices::PriceHit>) -> Vec<P
     out
 }
 
+fn to_ek(h: db::ek::EkHit) -> Option<EkRef> {
+    Some(EkRef {
+        ep: h.ep.parse().ok()?,
+        menge: h.menge.and_then(|m| m.parse().ok()),
+        einheit: h.einheit,
+        bezeichnung: h.bezeichnung,
+        lieferant: h.lieferant,
+        date: h.belegdatum.unwrap_or_else(|| h.mtime.date_naive()),
+        path: h.rel_path,
+        similarity: h.similarity,
+    })
+}
+
 /// Hängt die Einkaufspreise an. Die Einheit filtert hier nicht (Lieferanten rechnen oft in t
 /// statt m²), sortiert aber: gleiche Einheit zuerst, dann nach Ähnlichkeit.
 fn add_ek(positions: &[&Position], hits: Vec<db::ek::EkHit>, out: &mut Vec<PriceSuggestion>) {
@@ -347,17 +568,7 @@ fn add_ek(positions: &[&Position], hits: Vec<db::ek::EkHit>, out: &mut Vec<Price
         let Some(oz) = pos.oz.value.clone() else {
             continue;
         };
-        let Ok(ep) = h.ep.parse() else { continue };
-        let r = EkRef {
-            ep,
-            menge: h.menge.and_then(|m| m.parse().ok()),
-            einheit: h.einheit,
-            bezeichnung: h.bezeichnung,
-            lieferant: h.lieferant,
-            date: h.belegdatum.unwrap_or_else(|| h.mtime.date_naive()),
-            path: h.rel_path,
-            similarity: h.similarity,
-        };
+        let Some(r) = to_ek(h) else { continue };
         let entry = match out.iter_mut().position(|s| s.oz == oz) {
             Some(i) => &mut out[i],
             None => {
@@ -390,7 +601,7 @@ fn add_ek(positions: &[&Position], hits: Vec<db::ek::EkHit>, out: &mut Vec<Price
 async fn suggestions(
     State(state): State<AppState>,
     _user: AuthUser,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<PriceSuggestion>>, ApiErr> {
     let full = load(&state, id).await?;
     let lv = parse_lv(&full)?;
@@ -418,6 +629,32 @@ async fn suggestions(
     Ok(Json(out))
 }
 
+/// Treffer der Preisauskunft je Art.
+const SEARCH_HITS: i64 = 40;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn price_search(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    ApiQuery(q): ApiQuery<SearchQuery>,
+) -> Result<Json<PriceSearch>, ApiErr> {
+    let query = extract::line("Suchtext", &q.q, 200)?;
+    if query.chars().count() < 3 {
+        return Ok(Json(PriceSearch::default()));
+    }
+    let refs = db::prices::search(&state.db, &query, SEARCH_HITS).await?;
+    let ek = db::prices::search_ek(&state.db, &query, SEARCH_HITS).await?;
+    Ok(Json(PriceSearch {
+        refs: refs.into_iter().filter_map(to_ref).collect(),
+        ek: ek.into_iter().filter_map(to_ek).collect(),
+    }))
+}
+
 fn file_stem(name: &str) -> &str {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     base.rsplit_once('.').map_or(base, |(stem, _)| stem)
@@ -426,7 +663,7 @@ fn file_stem(name: &str) -> &str {
 async fn export(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Path((id, format)): Path<(Uuid, String)>,
+    ApiPath((id, format)): ApiPath<(Uuid, String)>,
 ) -> Result<Json<LvExport>, ApiErr> {
     let format = ExportFormat::parse(&format)
         .ok_or_else(|| ApiErr::bad_request("Format muss x84, d84 oder xlsx sein"))?;
@@ -459,6 +696,8 @@ async fn export(
             )
         }
         ExportFormat::D84 => {
+            // Bieter: Einstellung `bidder_name`; leer bleibt der Satz 04 der D83 stehen
+            // (so verspricht es das Admin-Formular, kein Rückfall auf den Firmennamen).
             let bidder = db::settings::get_raw(&state.db, KEY_BIDDER)
                 .await?
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -473,10 +712,20 @@ async fn export(
                 ..Default::default()
             };
             let bytes = export::lv_to_xlsx(&lv, &opts).map_err(|e| write_err(&e))?;
-            let missing = lv
+            let missing: Vec<String> = lv
                 .positions()
                 .filter(|p| p.ep.value.is_none())
-                .filter_map(|p| p.oz.value.clone())
+                .map(|p| match &p.oz.value {
+                    Some(oz) => oz.to_string(),
+                    None => {
+                        p.oz.raw
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ohne OZ")
+                            .to_string()
+                    }
+                })
                 .collect();
             (format!("{stem}.xlsx"), bytes, missing)
         }
@@ -571,6 +820,64 @@ mod tests {
             prices: vec![entry("01.0010", Some(Decimal::new(-1, 0)))],
         };
         assert!(apply_prices(&mut lv, &negative).is_err());
+    }
+
+    #[test]
+    fn repriced_d84_template_keeps_implicit_quantity() {
+        // Eigene D84 als Vorlage: nur Satz 23, GP 1.500 = 5 × EP 300 ohne Menge in der Datei.
+        let mut s = String::new();
+        for (i, l) in [
+            "00        84 23B0424                                          1122PPPPI90",
+            "2301010001  0000030000  000000150000",
+            "320101      000000150000",
+            "99000000150000",
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.push_str(&format!("{l:<74}{:06}\r\n", i + 1));
+        }
+        let original = s.into_bytes();
+        let mut lv = gaeb::import(&original).unwrap().lv;
+        let req = |ep| PriceUpdateRequest {
+            revision: 1,
+            prices: vec![entry("01.01.0001", Some(ep))],
+        };
+        // Unveränderter EP darf den GP nicht auf den EP zusammenfallen lassen.
+        apply_prices(&mut lv, &req(Decimal::new(300, 0))).unwrap();
+        apply_prices(&mut lv, &req(Decimal::new(310, 0))).unwrap();
+        let out = gaeb::write_d84(&original, &lv, None).unwrap();
+        assert_eq!(out.total, Decimal::new(1550, 0));
+        assert!(
+            String::from_utf8_lossy(&out.bytes).contains("2301010001  0000031000  000000155000")
+        );
+    }
+
+    fn meta(discount: Decimal) -> LvMetaUpdate {
+        LvMetaUpdate {
+            name: "Test".into(),
+            project_id: None,
+            status: LvStatus::Entwurf,
+            due_at: None,
+            discount_pct: discount,
+            notes: String::new(),
+            assign_offer_nr: false,
+        }
+    }
+
+    #[test]
+    fn discount_checked_after_rounding() {
+        assert_eq!(
+            meta_of(&meta(Decimal::new(99_995, 3))).unwrap_err().code,
+            "bad_request"
+        );
+        assert_eq!(
+            meta_of(&meta(Decimal::new(99_994, 3)))
+                .unwrap()
+                .discount_pct,
+            "99.99"
+        );
+        assert!(meta_of(&meta(Decimal::new(-1, 3))).is_ok());
     }
 
     fn hit(idx: i32, ep: &str, einheit: Option<&str>, lv: &str) -> db::prices::PriceHit {

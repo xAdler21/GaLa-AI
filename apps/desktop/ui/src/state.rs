@@ -1,9 +1,14 @@
-//! Gemeinsamer Zustand der Oberflaeche und die Ablaeufe (Start, Health-Abfrage, Update-Pruefung).
+//! Gemeinsamer Zustand der Oberfläche: Bildschirm, Navigation mit Verlauf, Meldungen
+//! (Toasts), Bestätigungsdialog, Einstellungen im Browser-Speicher und die Abläufe (Start,
+//! Health-Abfrage, Update-Prüfung).
 
-use api_types::client::{ApiError, ChatResponse, HealthResponse, MaintenanceInfo, UserInfo};
+use std::sync::Arc;
+
+use api_types::client::{ApiError, ChatResponse, HealthResponse, MaintenanceInfo, Role, UserInfo};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use uuid::Uuid;
 
 use crate::tauri::{self, UpdateInfo};
 
@@ -16,11 +21,93 @@ pub enum Screen {
     Unreachable,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Chat,
+/// Seite in der Hauptansicht. IDs gehören zur Route, damit „Zurück“ dorthin führt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Dashboard,
     Offers,
+    Offer(Uuid),
+    /// Druckansicht des Angebots (Angebotsschreiben).
+    OfferPrint(Uuid),
+    Projects,
+    Project(Uuid),
+    Customers,
+    Customer(Uuid),
+    Reminders,
+    Prices,
+    Chat,
     Settings,
+}
+
+impl Route {
+    /// Hauptbereich in der Seitenleiste.
+    pub fn section(&self) -> Route {
+        match self {
+            Route::Offer(_) | Route::OfferPrint(_) => Route::Offers,
+            Route::Project(_) => Route::Projects,
+            Route::Customer(_) => Route::Customers,
+            r => r.clone(),
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.section() {
+            Route::Dashboard => "Übersicht",
+            Route::Offers => "Angebote",
+            Route::Projects => "Projekte",
+            Route::Customers => "Kunden",
+            Route::Reminders => "Wiedervorlagen",
+            Route::Prices => "Preisauskunft",
+            Route::Chat => "Assistent",
+            Route::Settings => "Einstellungen",
+            _ => "",
+        }
+    }
+
+    /// Für den Browser-Speicher (letzte Seite beim Start).
+    fn key(&self) -> Option<&'static str> {
+        match self {
+            Route::Dashboard => Some("dashboard"),
+            Route::Offers => Some("offers"),
+            Route::Projects => Some("projects"),
+            Route::Customers => Some("customers"),
+            Route::Reminders => Some("reminders"),
+            Route::Prices => Some("prices"),
+            Route::Chat => Some("chat"),
+            Route::Settings => Some("settings"),
+            _ => None,
+        }
+    }
+
+    fn from_key(k: &str) -> Option<Route> {
+        [
+            Route::Dashboard,
+            Route::Offers,
+            Route::Projects,
+            Route::Customers,
+            Route::Reminders,
+            Route::Prices,
+            Route::Chat,
+            Route::Settings,
+        ]
+        .into_iter()
+        .find(|r| r.key() == Some(k))
+    }
+}
+
+/// Auftrag an eine Seite, der beim Öffnen ausgeführt wird (z. B. aus der Befehlspalette).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intent {
+    NewCustomer,
+    NewProject {
+        customer: Option<Uuid>,
+    },
+    ImportLv {
+        project: Option<Uuid>,
+    },
+    NewReminder,
+    /// Preisauskunft mit diesem Suchbegriff öffnen.
+    PriceSearch(String),
 }
 
 #[derive(Clone, PartialEq)]
@@ -35,7 +122,7 @@ pub enum UpdateState {
 
 #[derive(Clone, PartialEq)]
 pub enum ChatState {
-    /// Laeuft noch: was der Assistent gerade tut und der bisher gestreamte Text.
+    /// Läuft noch: was der Assistent gerade tut und der bisher gestreamte Text.
     Pending {
         status: String,
         text: String,
@@ -45,20 +132,73 @@ pub enum ChatState {
     Failed(String),
 }
 
-/// Liegt im globalen Verlauf (`Ctx::chat`) und ueberlebt den Seitenwechsel. Deshalb `Arc`-Signale:
-/// ein `RwSignal` gehoerte der Chat-Seite und waere nach dem Wechsel zu "Angebote" verworfen
-/// (Zugriff darauf = Panik, die Oberflaeche haengt).
+/// Liegt im globalen Verlauf (`Ctx::chat`) und überlebt den Seitenwechsel. Deshalb
+/// `Arc`-Signale: ein `RwSignal` gehörte der Chat-Seite und wäre nach dem Wechsel verworfen
+/// (Zugriff darauf = Panik, die Oberfläche hängt).
 #[derive(Clone)]
 pub struct ChatEntry {
-    pub id: usize,
+    pub id: u32,
     pub question: String,
     pub state: ArcRwSignal<ChatState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToastKind {
+    Ok,
+    Info,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+/// Bestätigungsdialog; `on_yes` läuft nach „Bestätigen“.
+#[derive(Clone)]
+pub struct ConfirmReq {
+    pub title: String,
+    pub message: String,
+    pub confirm: String,
+    pub danger: bool,
+    pub on_yes: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Darstellung: Systemvorgabe, hell oder dunkel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    fn parse(s: &str) -> Theme {
+        match s {
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            _ => Theme::System,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Ctx {
     pub screen: RwSignal<Screen>,
-    pub page: RwSignal<Page>,
+    pub route: RwSignal<Route>,
+    back_stack: RwSignal<Vec<Route>>,
+    fwd_stack: RwSignal<Vec<Route>>,
+    pub intent: RwSignal<Option<Intent>>,
     pub health: RwSignal<Option<HealthResponse>>,
     pub offline: RwSignal<bool>,
     pub version: RwSignal<String>,
@@ -68,15 +208,31 @@ pub struct Ctx {
     pub fatal: RwSignal<ApiError>,
     pub update: RwSignal<UpdateState>,
     pub chat: RwSignal<Vec<ChatEntry>>,
-    /// Geöffnetes LV auf der Seite „Angebote“ (bleibt beim Seitenwechsel erhalten).
-    pub offer: RwSignal<Option<String>>,
+    pub toasts: RwSignal<Vec<Toast>>,
+    pub confirm_req: RwSignal<Option<ConfirmReq>>,
+    pub palette: RwSignal<bool>,
+    pub theme: RwSignal<Theme>,
+    pub sidebar_collapsed: RwSignal<bool>,
+    /// Zähler, den Seiten beobachten, um nach Änderungen neu zu laden (z. B. Wiedervorlagen).
+    pub refresh: RwSignal<u64>,
+    /// Ungespeicherte Eingaben (Warnung vor dem Verlassen der Seite).
+    pub dirty: RwSignal<bool>,
+    /// Name des geöffneten Datensatzes für die Brotkrumen (setzt die Detailseite).
+    pub crumb: RwSignal<Option<String>>,
 }
 
 impl Ctx {
     pub fn new() -> Self {
-        Self {
+        let theme = Theme::parse(&storage_get("theme").unwrap_or_default());
+        let route = storage_get("route")
+            .and_then(|k| Route::from_key(&k))
+            .unwrap_or(Route::Dashboard);
+        let ctx = Self {
             screen: RwSignal::new(Screen::Boot),
-            page: RwSignal::new(Page::Chat),
+            route: RwSignal::new(route),
+            back_stack: RwSignal::new(Vec::new()),
+            fwd_stack: RwSignal::new(Vec::new()),
+            intent: RwSignal::new(None),
             health: RwSignal::new(None),
             offline: RwSignal::new(false),
             version: RwSignal::new(String::new()),
@@ -89,8 +245,203 @@ impl Ctx {
             }),
             update: RwSignal::new(UpdateState::Idle),
             chat: RwSignal::new(Vec::new()),
-            offer: RwSignal::new(None),
+            toasts: RwSignal::new(Vec::new()),
+            confirm_req: RwSignal::new(None),
+            palette: RwSignal::new(false),
+            theme: RwSignal::new(theme),
+            sidebar_collapsed: RwSignal::new(storage_get("sidebar") == Some("collapsed".into())),
+            refresh: RwSignal::new(0),
+            dirty: RwSignal::new(false),
+            crumb: RwSignal::new(None),
+        };
+        apply_theme(theme);
+        ctx
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.user
+            .with(|u| u.as_ref().is_some_and(|u| u.role == Role::Admin))
+    }
+
+    /// Führt `f` aus; bei ungespeicherten Eingaben erst nach Rückfrage.
+    pub(crate) fn guarded(&self, f: impl Fn() + Send + Sync + 'static) {
+        if self.dirty.get_untracked() {
+            self.confirm(
+                "Ungespeicherte Änderungen",
+                "Auf dieser Seite gibt es Eingaben, die noch nicht gespeichert sind. Seite trotzdem verlassen?",
+                "Verwerfen und weiter",
+                true,
+                f,
+            );
+        } else {
+            f();
         }
+    }
+
+    /// Öffnet eine Seite und merkt die aktuelle für „Zurück“.
+    pub fn go(&self, route: Route) {
+        if self.route.get_untracked() == route {
+            return;
+        }
+        let ctx = *self;
+        self.guarded(move || ctx.go_now(route.clone()));
+    }
+
+    fn go_now(&self, route: Route) {
+        let current = self.route.get_untracked();
+        if current == route {
+            return;
+        }
+        self.back_stack.update(|s| {
+            s.push(current);
+            if s.len() > 50 {
+                s.remove(0);
+            }
+        });
+        self.fwd_stack.update(Vec::clear);
+        self.set_route(route);
+    }
+
+    /// Öffnet eine Seite mit einem Auftrag (z. B. „neuer Kunde“).
+    pub fn go_with(&self, route: Route, intent: Intent) {
+        if self.route.get_untracked() == route {
+            // Seite ist schon offen: sie beobachtet `intent` selbst.
+            self.intent.set(Some(intent));
+            return;
+        }
+        let ctx = *self;
+        // Auftrag erst setzen, wenn wirklich gewechselt wird (Rückfrage kann abgebrochen werden).
+        self.guarded(move || {
+            ctx.intent.set(Some(intent.clone()));
+            ctx.go_now(route.clone());
+        });
+    }
+
+    /// Nimmt den Auftrag für die Seite (einmalig).
+    pub fn take_intent(&self) -> Option<Intent> {
+        let i = self.intent.get_untracked();
+        if i.is_some() {
+            self.intent.set(None);
+        }
+        i
+    }
+
+    pub fn can_back(&self) -> bool {
+        self.back_stack.with(|s| !s.is_empty())
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.fwd_stack.with(|s| !s.is_empty())
+    }
+
+    pub fn back(&self) {
+        let ctx = *self;
+        self.guarded(move || ctx.back_now());
+    }
+
+    fn back_now(&self) {
+        let Some(prev) = self.back_stack.try_update(Vec::pop).flatten() else {
+            return;
+        };
+        let current = self.route.get_untracked();
+        self.fwd_stack.update(|s| s.push(current));
+        self.set_route(prev);
+    }
+
+    pub fn forward(&self) {
+        let ctx = *self;
+        self.guarded(move || ctx.forward_now());
+    }
+
+    fn forward_now(&self) {
+        let Some(next) = self.fwd_stack.try_update(Vec::pop).flatten() else {
+            return;
+        };
+        let current = self.route.get_untracked();
+        self.back_stack.update(|s| s.push(current));
+        self.set_route(next);
+    }
+
+    fn set_route(&self, route: Route) {
+        if let Some(k) = route.key() {
+            storage_set("route", k);
+        }
+        self.dirty.set(false);
+        self.crumb.set(None);
+        self.route.set(route);
+    }
+
+    /// Kurze Meldung unten rechts; verschwindet von selbst.
+    pub fn toast(&self, kind: ToastKind, text: impl Into<String>) {
+        let text = text.into();
+        let id = next_id();
+        let toasts = self.toasts;
+        toasts.update(|t| {
+            t.retain(|x| x.text != text);
+            t.push(Toast { id, kind, text });
+            if t.len() > 4 {
+                t.remove(0);
+            }
+        });
+        let ms = if kind == ToastKind::Error { 8000 } else { 4000 };
+        spawn_local(async move {
+            TimeoutFuture::new(ms).await;
+            toasts.try_update(|t| t.retain(|x| x.id != id));
+        });
+    }
+
+    pub fn ok(&self, text: impl Into<String>) {
+        self.toast(ToastKind::Ok, text);
+    }
+
+    pub fn info(&self, text: impl Into<String>) {
+        self.toast(ToastKind::Info, text);
+    }
+
+    /// Fehler melden: Sitzung/Wartung zentral behandeln, sonst als Meldung zeigen.
+    pub fn error(&self, e: &ApiError) {
+        self.handle_error(e);
+        if !matches!(
+            e.code.as_str(),
+            "unauthorized" | "maintenance" | "no_server"
+        ) {
+            self.toast(ToastKind::Error, e.message.clone());
+        }
+    }
+
+    /// Fragt nach und ruft bei „Ja“ `on_yes` auf.
+    pub fn confirm(
+        &self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm: impl Into<String>,
+        danger: bool,
+        on_yes: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.confirm_req.set(Some(ConfirmReq {
+            title: title.into(),
+            message: message.into(),
+            confirm: confirm.into(),
+            danger,
+            on_yes: Arc::new(on_yes),
+        }));
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        storage_set("theme", theme.as_str());
+        apply_theme(theme);
+        self.theme.set(theme);
+    }
+
+    pub fn toggle_sidebar(&self) {
+        let collapsed = !self.sidebar_collapsed.get_untracked();
+        storage_set("sidebar", if collapsed { "collapsed" } else { "open" });
+        self.sidebar_collapsed.set(collapsed);
+    }
+
+    /// Lässt Seiten, die `refresh` beobachten, neu laden.
+    pub fn bump(&self) {
+        self.refresh.update(|n| *n += 1);
     }
 
     /// Aktive Wartung laut letzter Health-Antwort.
@@ -113,11 +464,16 @@ impl Ctx {
         }
     }
 
-    /// Zentrale Fehlerbehandlung: 401 fuehrt zur Anmeldung, 503 "maintenance" loest sofort eine Health-Abfrage aus.
+    /// Zentrale Fehlerbehandlung: 401 führt zur Anmeldung, 503 „maintenance“ löst sofort eine
+    /// Health-Abfrage aus.
     pub fn handle_error(&self, e: &ApiError) {
         match e.code.as_str() {
             "unauthorized" => {
-                self.user.set(None);
+                // `user` bleibt stehen: meldet sich derselbe Nutzer wieder an, geht es auf der
+                // offenen Seite weiter (siehe Anmeldung).
+                if self.screen.get_untracked() == Screen::Login {
+                    return;
+                }
                 self.notice.set(Some(
                     "Die Sitzung ist abgelaufen. Bitte erneut anmelden.".into(),
                 ));
@@ -131,6 +487,56 @@ impl Ctx {
             _ => {}
         }
     }
+
+    /// Nach Abmelden oder Serverwechsel: nichts vom vorigen Nutzer stehen lassen.
+    pub fn reset_session(&self) {
+        self.user.set(None);
+        self.chat.set(Vec::new());
+        self.back_stack.set(Vec::new());
+        self.fwd_stack.set(Vec::new());
+        self.intent.set(None);
+        self.dirty.set(false);
+        self.crumb.set(None);
+        self.route.set(Route::Dashboard);
+    }
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fortlaufende IDs für Toasts und Chat-Einträge (nie wiederverwendet, auch nicht nach
+/// „Neue Unterhaltung“: alte Antworten dürfen nicht in neue Einträge laufen).
+pub fn next_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Wert aus dem Browser-Speicher (nur Komfort: fehlt er, gilt der Standard).
+pub fn storage_get(key: &str) -> Option<String> {
+    storage()?.get_item(&format!("gala.{key}")).ok().flatten()
+}
+
+pub fn storage_set(key: &str, value: &str) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(&format!("gala.{key}"), value);
+    }
+}
+
+fn apply_theme(theme: Theme) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+    {
+        let _ = el.set_attribute("data-theme", theme.as_str());
+    }
 }
 
 pub async fn refresh_health(ctx: Ctx) {
@@ -139,26 +545,36 @@ pub async fn refresh_health(ctx: Ctx) {
             ctx.offline.set(false);
             ctx.health.set(Some(h));
         }
-        // Letzten Stand behalten: Eine Wartung bleibt gesperrt, auch wenn der Server gerade neu startet.
+        // Letzten Stand behalten: Eine Wartung bleibt gesperrt, auch wenn der Server gerade
+        // neu startet.
         Err(_) => ctx.offline.set(true),
     }
 }
 
-/// Dauerschleife: alle 30 s (waehrend Wartung alle 10 s) den Health-Endpunkt abfragen.
+/// Dauerschleife: alle 30 s (während Wartung alle 10 s) den Health-Endpunkt abfragen. Endet
+/// eine Wartung, wird der Nutzer neu geladen (beim Start in der Wartung fehlte er).
 pub async fn health_loop(ctx: Ctx) {
     loop {
-        let wait = if ctx
+        let in_maintenance = ctx
             .health
             .get_untracked()
-            .is_some_and(|h| h.maintenance.enabled)
+            .is_some_and(|h| h.maintenance.enabled);
+        TimeoutFuture::new(if in_maintenance { 10_000 } else { 30_000 }).await;
+        if ctx.server.get_untracked().is_empty() || ctx.screen.get_untracked() == Screen::Setup {
+            continue;
+        }
+        refresh_health(ctx).await;
+        let ended = in_maintenance
+            && !ctx
+                .health
+                .get_untracked()
+                .is_some_and(|h| h.maintenance.enabled);
+        if ended
+            && ctx.screen.get_untracked() == Screen::Main
+            && ctx.user.get_untracked().is_none()
+            && let Ok(u) = tauri::me().await
         {
-            10_000
-        } else {
-            30_000
-        };
-        TimeoutFuture::new(wait).await;
-        if !ctx.server.get_untracked().is_empty() && ctx.screen.get_untracked() != Screen::Setup {
-            refresh_health(ctx).await;
+            ctx.user.set(Some(u));
         }
     }
 }
@@ -213,12 +629,12 @@ pub async fn start(ctx: Ctx) {
     match tauri::me().await {
         Ok(u) => {
             ctx.user.set(Some(u));
-            ctx.page.set(Page::Chat);
             ctx.screen.set(Screen::Main);
         }
         Err(e) => match e.code.as_str() {
             "unauthorized" => ctx.screen.set(Screen::Login),
-            // Wartung: Token ist vermutlich gueltig, ein 401 spaeter fuehrt zur Anmeldung.
+            // Wartung: Token ist vermutlich gültig; nach der Wartung lädt `health_loop` den
+            // Nutzer, ein 401 später führt zur Anmeldung.
             "maintenance" => ctx.screen.set(Screen::Main),
             _ => {
                 ctx.fatal.set(e);

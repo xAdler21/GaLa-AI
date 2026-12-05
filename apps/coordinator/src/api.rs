@@ -36,6 +36,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(update_check),
         )
         .merge(crate::lvs::router())
+        .merge(crate::customers::router())
+        .merge(crate::projects::router())
+        .merge(crate::reminders::router())
+        .merge(crate::dashboard::router())
         .layer(middleware::from_fn_with_state(
             state,
             maintenance::middleware,
@@ -95,7 +99,12 @@ async fn login(
             "Benutzername und Passwort erforderlich",
         ));
     }
-    if let Some(wait) = state.limiter.blocked(&username, &ip) {
+    // Zu lange Namen gibt es nicht; sie sollen auch keinen Platz im Limiter belegen.
+    if username.chars().count() > auth::MAX_USERNAME_CHARS {
+        return Err(ApiErr::bad_request("Benutzername zu lang"));
+    }
+    // Der Versuch zählt schon vor der Prüfung, damit parallele Anfragen die Grenze nicht umgehen.
+    if let Err(wait) = state.limiter.try_begin(&username, &ip) {
         return Err(ApiErr::too_many(format!(
             "Zu viele Fehlversuche, bitte in {} Minuten erneut versuchen",
             wait.as_secs().div_ceil(60).max(1)
@@ -103,20 +112,15 @@ async fn login(
     }
 
     let user = db::users::find_by_username(&state.db, &username).await?;
-    // Argon2 ist rechenintensiv: nicht auf dem Async-Executor ausführen. Auch bei unbekanntem
-    // Nutzer wird gerechnet, damit die Antwortzeit nichts verrät.
+    // Auch bei unbekanntem Nutzer wird gerechnet, damit die Antwortzeit nichts verrät.
     let hash = user
         .as_ref()
         .map_or_else(|| auth::dummy_hash().to_string(), |u| u.pw_hash.clone());
-    let password = req.password;
-    let password_ok = tokio::task::spawn_blocking(move || auth::verify_password(&password, &hash))
-        .await
-        .unwrap_or(false);
+    let password_ok = auth::verify_password_limited(req.password, hash).await;
 
     let user = match user {
         Some(u) if password_ok && !u.disabled => u,
         _ => {
-            state.limiter.record_failure(&username, &ip);
             db::audit::record(
                 &state.db,
                 None,
@@ -127,7 +131,7 @@ async fn login(
             return Err(ApiErr::unauthorized("Benutzername oder Passwort falsch"));
         }
     };
-    state.limiter.clear(&username, &ip);
+    state.limiter.succeeded(&username, &ip);
 
     let token = auth::new_token();
     let expires_at = Utc::now() + Duration::days(TOKEN_DAYS);
@@ -230,16 +234,18 @@ async fn chat_stream(
 
 async fn update_check(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((target, arch, current_version)): Path<(String, String, String)>,
 ) -> Result<Response, ApiErr> {
     let current = updates::parse_version(&current_version)
         .ok_or_else(|| ApiErr::bad_request("Ungültige Versionsnummer"))?;
     let platform = format!("{target}-{arch}");
     let releases = db::releases::list_published(&state.db, &platform).await?;
-    Ok(
-        match updates::decide(&releases, &current, &state.cfg.public_url) {
-            Some(update) => Json(update).into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
-        },
-    )
+    // Apps, die den Server per IP ansprechen, sollen auch per IP herunterladen.
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let base = updates::base_url(&state.cfg.public_url, host);
+    Ok(match updates::decide(&releases, &current, &base) {
+        Some(update) => Json(update).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }

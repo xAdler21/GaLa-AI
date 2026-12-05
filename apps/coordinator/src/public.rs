@@ -21,6 +21,7 @@ pub fn router() -> Router<AppState> {
         .route("/releases/{version}/{file}", get(release_file))
         .route("/ca.crt", get(ca_crt))
         .route("/static/style.css", get(style))
+        .route("/static/htmx.min.js", get(htmx))
         .route("/healthz", get(|| async { "ok" }))
 }
 
@@ -112,6 +113,25 @@ async fn style() -> Response {
             ),
         ],
         include_str!("../static/style.css"),
+    )
+        .into_response()
+}
+
+/// htmx 2.0.4 (Lizenz 0BSD), unverändert von unpkg; SHA-384 (SRI):
+/// `HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+`.
+async fn htmx() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        include_str!("../static/htmx.min.js"),
     )
         .into_response()
 }

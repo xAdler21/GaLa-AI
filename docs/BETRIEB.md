@@ -187,7 +187,7 @@ Jede Änderung steht in `audit_log`. Die internen Routen (`:8081`) sind nur für
 - Der Nutzer `claude` hat auf jeder VM sudo NOPASSWD. Sein Schlüssel wird **nicht** aus `~claude/.ssh/authorized_keys` geliefert (`AuthorizedKeysFile none`), sondern über den `AuthorizedKeysCommand` `/usr/local/lib/gala/claude-keys %u` (läuft als `nobody`).
 - Das Skript fragt `GET http://gala-coordinator:8081/internal/claude-access` (3 s Timeout). Bei `{"enabled": true}` gibt es `/etc/gala/claude_authorized_keys` aus, sonst nichts. Für jeden anderen Nutzer als `claude` ist die Ausgabe immer leer.
 - **Coordinator nicht erreichbar oder unbrauchbare Antwort:** Standard ist fail-closed. Pro VM umstellbar in `/etc/gala/claude-access.conf` (`FAIL_MODE=open`).
-- `gala-claude-reaper.timer` (alle 30 s) beendet per `loginctl terminate-user claude` und `pkill -KILL -u claude` alle Sitzungen, solange der Zugang nicht erlaubt ist (gleiche Regel wie beim Login, inkl. `FAIL_MODE`).
+- `gala-claude-reaper.timer` (alle 30 s) beendet per `loginctl terminate-user claude` und `pkill -KILL -u claude` alle Sitzungen, sobald der Schalter sicher aus ist (`enabled: false`). Ist der Coordinator nicht erreichbar, beendet er sie bei `FAIL_MODE=closed` erst nach 2 Minuten ohne Antwort, bei `FAIL_MODE=open` gar nicht; ein einzelner Netzfehler beendet also nichts.
 - Die sshd-Konfiguration (`/etc/ssh/sshd_config.d/50-gala-claude.conf`) gilt nur im Block `Match User claude`. Der Admin-Zugang des Betreibers und alle anderen Nutzer bleiben unberührt. `install.sh` prüft mit `sshd -t`, bevor sshd neu geladen wird, und rollt bei einem Fehler zurück.
 - Grenze des Mechanismus: Der Schalter steuert den **Login**. Ein bereits eingeloggter `claude` hat wegen sudo Root-Rechte und könnte den Mechanismus prinzipiell ändern. Deshalb ist der Reaper nur ein Komfort- und Hygienemechanismus, keine Sicherheitsgrenze gegen einen böswilligen Nutzer mit Root-Rechten.
 
@@ -209,19 +209,22 @@ gala-update.path ─► gala-update.service ─► deploy/coordinator/update.sh 
 
 Ablauf von `update.sh`:
 
-1. Anfrage lesen (`jq`), löschen, `update-status.json` auf `running` setzen (atomar per tmp + `mv`).
+1. Anfrage lesen (`jq`), `update-status.json` auf `running` setzen (atomar per `mktemp` + `mv`), erst dann die Anfrage löschen. So sieht der Coordinator nie „keine Anfrage und kein Update“ und nimmt keine zweite Anfrage an.
 2. `git fetch` und `git checkout --detach` des Refs (Branch, Tag oder SHA) in `/opt/gala`.
-3. gala-coordinator: Plattenplatz prüfen, Images des Commits bereitstellen (`images.sh`, Abschnitt 5.1), `up -d`, Health-Check auf `http://127.0.0.1:8080/api/v1/health`, CA nach `ca.crt` kopieren, aufräumen (`disk.sh cleanup`).
-4. gala-ocr: per SSH (`gala-deploy`, Forced Command) mit der aufgelösten Commit-SHA: fetch, checkout, Image bereitstellen, up, aufräumen.
+3. gala-coordinator: systemd-Units und Host-Dateien abgleichen (`sync-host.sh`, siehe Hinweise), Plattenplatz prüfen, Images des Commits bereitstellen (`images.sh`, Abschnitt 5.1), `up -d`, Health-Check auf `http://127.0.0.1:8080/api/v1/health` (bis `GALA_HEALTH_WAIT_S`, Standard 900 s, weil der Chatbot beim Start das Embedding-Modell lädt), CA nach `ca.crt` kopieren und die Markierung `.gala-share` anlegen (`copy-ca.sh`), aufräumen (`disk.sh cleanup`).
+4. gala-ocr: per SSH (`gala-deploy`, Forced Command) mit der aufgelösten Commit-SHA: fetch, checkout, Host-Dateien abgleichen, Image bereitstellen, up, aufräumen.
 5. gala-llm: nur wenn sich `deploy/llm/` zwischen altem und neuem Commit geändert hat: pull, up, Health abwarten.
 6. War „Wartungsmodus“ angefordert, setzt das Skript `POST http://127.0.0.1:8081/internal/maintenance` mit `{"enabled": false}` und `X-Gala-Internal-Token`.
 7. Status `succeeded` mit Meldung und `log_tail`.
 
 **Fehler:** `update-status.json` zeigt `failed` mit Meldung und den letzten Logzeilen, der Wartungsmodus **bleibt an**. Nach der Ursachenanalyse das Update erneut auslösen. Das vollständige Log: `/var/log/gala/update.log` (vorheriges: `update.log.1`).
 
+**Abbruch:** Eine Trap fängt Fehler (ERR), Signale (TERM/INT, z. B. `systemctl stop gala-update.service` oder der Timeout von 3600 s) und jedes andere vorzeitige Ende ab: Status `failed`, die Anfrage wird weggeräumt (sonst startete `gala-update.path` das Skript sofort wieder). Nur ein harter Abbruch (SIGKILL, Stromausfall) hinterlässt `running`. Das setzt der nächste Lauf auf `failed`; der Coordinator wertet ein `running` nach 2 Stunden ohnehin als `failed`.
+
 Hinweise:
 - Das Skript ersetzt sich beim Checkout selbst; es ist deshalb komplett in eine Funktion gekapselt.
-- Änderungen an den systemd-Units des Coordinators übernimmt `update.sh` automatisch. Bei Änderungen an `install.sh`-Teilen (Firewall, Mounts, ufw) das Skript einmal von Hand erneut ausführen.
+- Änderungen an den systemd-Units des Coordinators übernimmt `update.sh` automatisch. Ebenso gleicht `deploy/common/sync-host.sh` auf allen drei VMs `docker-firewall.sh` (danach wird die Firewall neu gesetzt), `claude-keys`, `claude-reaper` und deren Units ab, aber nur Dateien, die `install.sh` schon installiert hat. Bei Änderungen an anderen `install.sh`-Teilen (Mounts, ufw) das Skript einmal von Hand erneut ausführen.
+- Gilt eine Änderung an `update.sh` selbst, wirkt sie erst ab dem nächsten Update: das laufende Update führt noch den alten Stand aus. Was schon beim ersten Update gelten muss, gehört deshalb in Skripte, die `update.sh` nach dem Checkout aufruft (z. B. `copy-ca.sh`).
 - Das Skript braucht die Executable-Bits nicht (Units und sudoers rufen `/bin/bash` auf).
 - Manuell: `sudo /opt/gala/deploy/ocr/update.sh <ref>` bzw. `…/llm/update.sh <ref>` auf der jeweiligen VM.
 
@@ -345,8 +348,8 @@ gala-ocr hat keine Grafikkarte. Die ursprünglich geplante GTX 950 ist entfallen
 | Desktop-App meldet Zertifikatsfehler | `ca.crt` auf dem Client installiert? Name in `GALA_HOSTNAME`/IP stimmt mit der Adresse überein? Nach Änderung von Name/IP Caddy neu starten (neues Zertifikat), CA bleibt gleich. |
 | `ca.crt` fehlt auf der Startseite | `sudo /opt/gala/deploy/coordinator/copy-ca.sh`; läuft Caddy (`dc.sh coordinator logs caddy`)? |
 | gala-ocr erreicht Postgres nicht | `nc -vz gala-coordinator 5432` von gala-ocr; `sudo iptables -S GALA-FW` auf dem Coordinator; Passwort in `ocr.env` gleich wie in `coordinator.env`? |
-| NFS-Mount hängt/fehlt | `showmount -e gala-coordinator` (ggf. mit `nfs-common`), `sudo exportfs -v` auf dem Coordinator, ufw 2049 von gala-ocr; Dateirechte: Nutzer `gala` hat auf beiden VMs UID 10001. |
-| NAS leer im Container | `mountpoint /mnt/archiv` auf dem Host; der Mount muss vor dem Container-Start bestehen (Docker wartet per Drop-in auf `mnt-archiv.mount`). Nach NAS-Ausfall Container neu starten. |
+| NFS-Mount hängt/fehlt | `showmount -e gala-coordinator` (ggf. mit `nfs-common`), `sudo exportfs -v` auf dem Coordinator, ufw 2049 von gala-ocr; Dateirechte: Nutzer `gala` hat auf beiden VMs UID 10001. worker-vision startet ohne die Markierung `/srv/gala/data/.gala-share` nicht (legt `copy-ca.sh` an, das `install.sh`/`update.sh` des Coordinators aufrufen; von Hand: `sudo touch /srv/gala/data/.gala-share` auf gala-coordinator): `sudo mount /srv/gala/data` auf gala-ocr, der Container sieht den Share danach ohne Neustart (rslave). |
+| NAS leer im Container | `mountpoint /mnt/archiv` auf dem Host; der Mount muss vor dem Container-Start bestehen (Docker wartet per Drop-in auf `mnt-archiv.mount`). Nach NAS-Ausfall Container neu starten. Fällt das NAS im Betrieb aus, stellen die Worker ihre Aufgaben ohne Versuch zurück und warten; der Scan löscht unter nicht lesbaren Ordnern nichts. |
 | Update wartet lange bei „Noch nicht ladbar“ | Läuft der Workflow „Images“ für den Commit noch, oder ist er rot (GitHub → Actions)? Pakete privat und VM nicht angemeldet (Abschnitt 5.1)? Notfalls `GALA_IMAGE_SOURCE=build`. |
 | Aufgaben bleiben in der Warteschlange | Admin-Panel → Dokumenten-Index: Meldet sich ein Worker der Rolle? Auf der VM `docker logs gala-worker-vision` bzw. `gala-worker-cpu`. Läuft die OCR überhaupt: `ocr-test.sh` (Abschnitt 8.3). |
 | Update bleibt auf `failed` | `update-status.json` (`log_tail`), `/var/log/gala/update.log`, `journalctl -u gala-update.service`. |

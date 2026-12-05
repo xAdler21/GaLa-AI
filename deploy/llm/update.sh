@@ -31,6 +31,16 @@ main() {
     || { echo "Ref/Commit nicht gefunden: $ref" >&2; return 1; }
   g checkout --force --detach "$commit"
   echo "[gala-llm] jetzt auf $(g log -1 --format='%h %s' "$commit")"
+  /bin/bash "$REPO/deploy/common/sync-host.sh"
+
+  # LLM_MODEL=none: kein Modell gewählt, also nichts laden und keinen Dienst starten.
+  local model
+  # shellcheck source=/dev/null
+  model=$(. /etc/gala/llm.env && printf '%s' "${LLM_MODEL:-}")
+  if [ "$model" = none ]; then
+    echo "[gala-llm] LLM_MODEL=none: Stack wird nicht gestartet."
+    return 0
+  fi
 
   echo "[gala-llm] docker compose pull + up"
   "$REPO/deploy/common/dc.sh" llm pull

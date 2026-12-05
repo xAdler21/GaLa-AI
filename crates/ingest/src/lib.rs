@@ -17,7 +17,7 @@ pub mod store;
 pub mod tiff;
 
 pub use chunk::{Chunk, ChunkConfig, PageText, chunk_pages, chunk_text};
-pub use scan::{DocKind, ScannedFile, detect_kind, diff, scan_dir, sha256_file};
+pub use scan::{DocKind, Scan, ScannedFile, detect_kind, diff, scan_dir, sha256_file};
 pub use store::{QueueConfig, SyncReport, Task, TaskKind};
 
 #[derive(Debug, thiserror::Error)]

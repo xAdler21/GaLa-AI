@@ -16,6 +16,9 @@ TS=$(date +%Y%m%d-%H%M%S)
 OUT="$DB_DIR/gala-$TS.dump"
 
 install -d -m 0750 "$DB_DIR"
+# Abbruch (Fehler, Signal): keinen halben Dump liegen lassen. Nach dem mv ist .tmp weg.
+trap 'rm -f "$OUT.tmp"' EXIT
+trap 'exit 1' INT TERM
 
 echo "[gala] pg_dump nach $OUT"
 # Custom-Format (-Fc): komprimiert, mit pg_restore auch teilweise einspielbar.

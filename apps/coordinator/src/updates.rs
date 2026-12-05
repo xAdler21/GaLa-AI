@@ -28,6 +28,22 @@ pub fn newest(releases: &[Release]) -> Option<(Version, &Release)> {
         .max_by(|a, b| a.0.cmp(&b.0))
 }
 
+/// Basis der Download-URLs: der Host, unter dem die App den Server erreicht hat (z. B. per IP),
+/// mit dem Schema aus `GALA_PUBLIC_URL`. Fehlt der `Host`-Header oder ist er ungültig, gilt
+/// `GALA_PUBLIC_URL`.
+pub fn base_url(public_url: &str, host: Option<&str>) -> String {
+    let valid = |h: &&str| {
+        !h.is_empty()
+            && h.len() <= 255
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    };
+    match (public_url.split_once("://"), host.filter(valid)) {
+        (Some((scheme, _)), Some(h)) => format!("{scheme}://{h}"),
+        _ => public_url.trim_end_matches('/').to_string(),
+    }
+}
+
 /// Download-URL einer Release-Datei.
 pub fn release_url(public_url: &str, version: &str, file: &str) -> String {
     format!(
@@ -104,6 +120,20 @@ mod tests {
     fn prerelease_is_older_than_release() {
         let rels = [test_release("1.0.0")];
         assert!(decide(&rels, &v("1.0.0-beta.1"), "https://x").is_some());
+    }
+
+    #[test]
+    fn download_base_follows_request_host() {
+        let public = "https://gala-coordinator";
+        assert_eq!(base_url(public, Some("10.10.0.235")), "https://10.10.0.235");
+        assert_eq!(
+            base_url(public, Some("gala-coordinator:8443")),
+            "https://gala-coordinator:8443"
+        );
+        assert_eq!(base_url(public, Some("[fd00::5]")), "https://[fd00::5]");
+        for bad in [None, Some(""), Some("evil/x"), Some("a b"), Some("x@y")] {
+            assert_eq!(base_url("https://gala/", bad), "https://gala", "{bad:?}");
+        }
     }
 
     #[test]

@@ -42,10 +42,14 @@ pub struct VisionOptions {
     pub preset: Preset,
     pub ocr_model_dir: Option<PathBuf>,
     pub embed_cache_dir: Option<PathBuf>,
+    /// Name dieses Workers (`index_task.worker`): OCR-Ergebnisse werden nur gespeichert,
+    /// solange die Aufgabe ihm gehört.
+    pub worker: String,
 }
 
 pub struct VisionHandler {
     pool: PgPool,
+    worker: String,
     archive_root: PathBuf,
     pdf: Arc<Actor<PdfEngine>>,
     ocr: Actor<PaddleOcr>,
@@ -68,6 +72,7 @@ impl VisionHandler {
             preset,
             ocr_model_dir,
             embed_cache_dir,
+            worker,
         } = opts;
         let ocr = Actor::spawn("ocr", move || {
             PaddleOcr::new(preset, device, ocr_model_dir).map_err(|e| anyhow!(e.to_string()))
@@ -83,6 +88,7 @@ impl VisionHandler {
         Ok(Self {
             store: PgVectorStore::new(pool.clone()),
             pool,
+            worker,
             archive_root,
             pdf,
             ocr,
@@ -100,18 +106,24 @@ impl VisionHandler {
         let path = self.archive_root.join(&info.rel_path);
         let index = page.saturating_sub(1);
 
-        let image = match info.kind {
+        let (image, dpi) = match info.kind {
             DocKind::Pdf => {
                 self.pdf
                     .call(move |engine| {
                         let doc = engine.open(&path).map_err(|e| error_chain(&e))?;
-                        doc.render(index, OCR_DPI).map_err(|e| error_chain(&e))
+                        // Große Pläne mit weniger dpi (Speicher); die OCR muss die echte kennen.
+                        let (w, h) = doc.page_size_pt(index).map_err(|e| error_chain(&e))?;
+                        let dpi = pdf::capped_dpi(w, h, OCR_DPI);
+                        let image = doc.render(index, dpi).map_err(|e| error_chain(&e))?;
+                        Ok((image, dpi))
                     })
                     .await?
             }
             // Scans haben ihre eigene Auflösung; OCR_DPI rechnet nur Koordinaten um.
             DocKind::Tiff => tokio::task::spawn_blocking(move || {
-                ingest::tiff::tiff_page(&path, index).map_err(|e| error_chain(&e))
+                ingest::tiff::tiff_page(&path, index)
+                    .map(|image| (image, OCR_DPI))
+                    .map_err(|e| error_chain(&e))
             })
             .await
             .context("TIFF-Thread abgestürzt")?,
@@ -130,7 +142,7 @@ impl VisionHandler {
                 engine
                     .recognize(vec![PageImage {
                         page: index,
-                        dpi: OCR_DPI,
+                        dpi,
                         image,
                     }])
                     .map_err(|e| e.to_string())
@@ -146,9 +158,14 @@ impl VisionHandler {
                 text,
             })
             .collect();
-        // Idempotent bei Wiederholung: Chunks dieser Seite zuerst entfernen.
-        store::delete_chunks(&self.pool, id, Some(page)).await?;
-        let n = store::insert_chunks(&self.pool, id, &chunks).await?;
+        // Idempotent bei Wiederholung: Chunks dieser Seite werden ersetzt. Veraltete Ergebnisse
+        // (Aufgabe inzwischen neu vergeben oder Dokument geändert) überschreiben nichts.
+        if !store::replace_page_chunks(&self.pool, task, &self.worker, page, &chunks).await? {
+            tracing::warn!(dokument = %info.rel_path, seite = page,
+                "Aufgabe gehört nicht mehr diesem Worker, OCR-Ergebnis verworfen");
+            return Ok(());
+        }
+        let n = chunks.len();
         if n > 0 {
             store::enqueue_embed_once(&self.pool, id).await?;
         }

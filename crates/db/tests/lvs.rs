@@ -31,6 +31,7 @@ async fn lv_roundtrip() {
             warnings: serde_json::json!(["w"]),
             stats: stats(0),
             created_by: user,
+            project_id: None,
         },
     )
     .await
@@ -40,7 +41,7 @@ async fn lv_roundtrip() {
     assert_eq!(full.row.revision, 1);
     assert!(full.row.created_by.unwrap().starts_with("lv-test-"));
     assert!(
-        db::lvs::list(&pool)
+        db::lvs::list(&pool, &Default::default())
             .await
             .unwrap()
             .iter()

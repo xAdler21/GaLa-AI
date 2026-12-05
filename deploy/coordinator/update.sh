@@ -3,14 +3,17 @@
 # Coordinator $GALA_STATE_DIR/update-request.json geschrieben hat).
 #
 # Ablauf (Vertrag siehe CLAUDE.md, "Server-Update aus dem Admin-Panel"):
-#   1. Anfrage lesen (jq) und löschen, Status "running" schreiben
+#   1. Anfrage lesen (jq), Status "running" schreiben, erst dann die Anfrage löschen
 #   2. git fetch + checkout des Refs in /opt/gala
 #   3. gala-coordinator: Images laden (oder bauen, siehe deploy/common/images.sh),
 #      docker compose up -d, Health abwarten, CA kopieren
 #   4. gala-ocr per SSH (Nutzer gala-deploy, Forced Command) aktualisieren
 #   5. gala-llm nur, wenn sich deploy/llm geändert hat
 #   6. Wartungsmodus beenden, falls er für dieses Update angefordert wurde
-#   Fehler: Status "failed" mit Meldung und log_tail; der Wartungsmodus bleibt an.
+#   Fehler oder Abbruch (ERR, TERM/INT, unerwartetes Ende): Status "failed" mit Meldung und
+#   log_tail, die Anfrage wird weggeräumt; der Wartungsmodus bleibt an.
+#   GALA_HEALTH_WAIT_S (coordinator.env, Standard 900): Wartezeit auf den Health-Check nach dem
+#   Neustart (der Chatbot lädt beim Start das Embedding-Modell).
 #
 # Das Skript kann sich beim git checkout selbst ersetzen. Deshalb steht alles in
 # main(), und die letzte Zeile ruft main auf und beendet das Skript sofort
@@ -20,7 +23,7 @@ set -Eeuo pipefail
 main() {
   local REPO=${GALA_REPO:-/opt/gala}
   local ENV_FILE=/etc/gala/coordinator.env
-  local LOG=/var/log/gala/update.log
+  LOG=/var/log/gala/update.log # global (EXIT-Trap)
   local DEPLOY_KEY=/etc/gala/deploy_key
   local KNOWN_HOSTS=/etc/gala/deploy_known_hosts
 
@@ -37,15 +40,29 @@ main() {
   # shellcheck source=/dev/null
   . "$ENV_FILE"
   set +a
-  local STATE_DIR=${GALA_STATE_DIR:-/var/lib/gala/state}
-  local REQ="$STATE_DIR/update-request.json"
-  local STATUS="$STATE_DIR/update-status.json"
+  # Global statt local: die EXIT-Trap kann nach dem Ende von main laufen.
+  STATE_DIR=${GALA_STATE_DIR:-/var/lib/gala/state}
+  REQ="$STATE_DIR/update-request.json"
+  STATUS="$STATE_DIR/update-status.json"
   local INTERNAL_URL=${GALA_INTERNAL_URL:-http://127.0.0.1:8081}
+
+  # Wir halten die Sperre: ein "running" stammt also von einem hart beendeten Lauf (SIGKILL,
+  # Stromausfall), der sonst bis zu 2 Stunden weitere Updates sperrt.
+  if [ "$(jq -r '.state // empty' "$STATUS" 2>/dev/null)" = running ]; then
+    local reset_tmp
+    reset_tmp=$(mktemp "$STATE_DIR/.update-status.XXXXXX")
+    jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '.state = "failed" | .finished_at = $now
+       | .message = "Abgebrochen: Das vorherige Update wurde hart beendet."' \
+      "$STATUS" >"$reset_tmp" && chmod 0644 "$reset_tmp" && mv -f "$reset_tmp" "$STATUS"
+    rm -f "$reset_tmp"
+  fi
 
   [ -f "$REQ" ] || return 0 # nichts zu tun
 
   # --- Zustand für Status und Fehlerbehandlung -------------------------------
-  local REF="" STARTED STEP="Anfrage lesen" WANT_MAINT_OFF=false
+  REF="" STEP="Anfrage lesen" FINISHED=false
+  local WANT_MAINT_OFF=false
   STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
   write_status() { # <state> <message> [finished_at]
@@ -53,7 +70,7 @@ main() {
     if [ -f "$LOG" ]; then
       log_tail=$(tail -n 80 "$LOG" | tail -c 12000 || true)
     fi
-    tmp="$STATE_DIR/.update-status.$$.tmp"
+    tmp=$(mktemp "$STATE_DIR/.update-status.XXXXXX")
     jq -n --arg state "$state" --arg ref "$REF" --arg started "$STARTED" \
       --arg finished "$finished" --arg message "$message" --arg log_tail "$log_tail" \
       '{state: $state, ref: $ref, started_at: $started,
@@ -64,12 +81,18 @@ main() {
   }
 
   fail() { # <meldung>
-    trap - ERR
+    trap - ERR EXIT INT TERM
+    FINISHED=true
     echo "FEHLER: $1" >&2
+    # Sonst startet gala-update.path das Skript sofort wieder (PathExists).
+    rm -f "$REQ"
     write_status failed "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     exit 1
   }
   trap 'fail "Fehlgeschlagen bei Schritt: $STEP (Zeile $LINENO)"' ERR
+  trap 'fail "Abgebrochen (Signal) bei Schritt: $STEP"' INT TERM
+  # Unerwartetes Ende ohne ERR (z. B. ${VAR:?}): nie auf "running" stehen bleiben.
+  trap '[ "$FINISHED" = true ] || fail "Unerwartet beendet bei Schritt: $STEP"' EXIT
 
   step() {
     STEP=$1
@@ -78,11 +101,12 @@ main() {
   }
 
   # --- Anfrage lesen und verbrauchen -----------------------------------------
+  # Erst "running" schreiben, dann die Anfrage löschen: so sieht der Coordinator nie "keine
+  # Anfrage und kein laufendes Update" und nimmt währenddessen keine zweite Anfrage an.
   local req
-  req=$(cat "$REQ")
-  rm -f "$REQ"
-  [ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
+  if [ -f "$LOG" ]; then mv -f "$LOG" "$LOG.1"; fi
   exec >"$LOG" 2>&1
+  req=$(cat "$REQ")
 
   REF=$(jq -r '.ref // empty' <<<"$req")
   REF=${REF:-${GALA_UPDATE_DEFAULT_REF:-main}}
@@ -90,6 +114,7 @@ main() {
     WANT_MAINT_OFF=true
   fi
   write_status running "Update läuft"
+  rm -f "$REQ"
 
   echo "Update angefordert von: $(jq -r '.requested_by // "?"' <<<"$req"), ref: $REF, Wartungsmodus: $WANT_MAINT_OFF"
   [[ $REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $REF != *..* ]] \
@@ -134,6 +159,7 @@ main() {
   if [ "$units_changed" -eq 1 ]; then
     systemctl daemon-reload
   fi
+  /bin/bash "$REPO/deploy/common/sync-host.sh"
 
   # --- 3. gala-coordinator ------------------------------------------------------
   step "Plattenplatz prüfen"
@@ -146,9 +172,9 @@ main() {
   step "docker compose up -d (coordinator-VM)"
   dc coordinator up -d --remove-orphans
 
-  step "Health-Check des Coordinators"
-  local ok=0
-  for _ in $(seq 1 60); do
+  step "Health-Check des Coordinators (bis ${GALA_HEALTH_WAIT_S:-900} s)"
+  local ok=0 deadline=$((SECONDS + ${GALA_HEALTH_WAIT_S:-900}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
     if curl -fsS --max-time 3 http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1; then
       ok=1
       break
@@ -158,6 +184,7 @@ main() {
   [ "$ok" -eq 1 ] || fail "Coordinator wurde nach dem Update nicht gesund (siehe log_tail)"
 
   step "Caddy-Root-CA bereitstellen"
+  # Legt auch die Markierung .gala-share an, die worker-vision auf gala-ocr prüft.
   GALA_DATA_DIR=/srv/gala/data "$REPO/deploy/coordinator/copy-ca.sh"
 
   step "Aufräumen (verwaiste Images, fstrim)"
@@ -203,7 +230,8 @@ main() {
   fi
 
   step "Fertig"
-  trap - ERR
+  trap - ERR EXIT INT TERM
+  FINISHED=true
   write_status succeeded "Update auf Version $(sed -n 's/^GALA_VERSION=//p' /etc/gala/image.env 2>/dev/null || g rev-parse --short "$commit") abgeschlossen" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }

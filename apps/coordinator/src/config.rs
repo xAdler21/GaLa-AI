@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 
+use crate::auth::Cidr;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Öffentlicher Listener (hinter Caddy).
@@ -29,6 +31,9 @@ pub struct Config {
     /// Ablage des Embedding-Modells (`GALA_EMBED_CACHE_DIR`, nur mit Feature `embed`).
     #[cfg_attr(not(feature = "embed"), allow(dead_code))]
     pub embed_cache_dir: Option<PathBuf>,
+    /// Proxys, deren `X-Forwarded-For` zählt (`GALA_TRUSTED_PROXIES`, CIDR-Liste, durch Komma
+    /// oder Leerzeichen getrennt). Leer: Loopback und private Netze.
+    pub trusted_proxies: Vec<Cidr>,
 }
 
 impl Config {
@@ -75,6 +80,14 @@ impl Config {
                 ),
             },
             embed_cache_dir: nonempty("GALA_EMBED_CACHE_DIR").map(PathBuf::from),
+            trusted_proxies: nonempty("GALA_TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split([',', ' '])
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    Cidr::parse(s).with_context(|| format!("GALA_TRUSTED_PROXIES ungültig: {s}"))
+                })
+                .collect::<anyhow::Result<_>>()?,
             cookie_secure: match nonempty("GALA_COOKIE_SECURE") {
                 None => true,
                 Some(v) => !matches!(
@@ -113,6 +126,7 @@ impl Config {
             llm_url: "http://gala-llm:8080".into(),
             rerank_url: None,
             embed_cache_dir: None,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -159,6 +173,25 @@ mod tests {
         assert_eq!(c.llm_url, "http://llm.test:9000");
         assert!(!c.cookie_secure);
         assert!(c.internal_token.is_none());
+    }
+
+    #[test]
+    fn trusted_proxies_list() {
+        assert!(
+            Config::from_lookup(|_| None)
+                .unwrap()
+                .trusted_proxies
+                .is_empty()
+        );
+        let c = Config::from_lookup(|k| {
+            (k == "GALA_TRUSTED_PROXIES").then(|| "172.18.0.0/16, 127.0.0.1".into())
+        })
+        .unwrap();
+        assert_eq!(c.trusted_proxies.len(), 2);
+        assert!(
+            Config::from_lookup(|k| (k == "GALA_TRUSTED_PROXIES").then(|| "kaputt".into()))
+                .is_err()
+        );
     }
 
     #[test]

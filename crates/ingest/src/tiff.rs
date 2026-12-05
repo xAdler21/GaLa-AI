@@ -33,6 +33,18 @@ const TAG_Y_RESOLUTION: u16 = 283;
 /// die Voreinstellung von `image`/`tiff` (256 MB) ist dafür zu klein.
 const MAX_ALLOC: u64 = 2 << 30;
 
+/// Größte Streckung der Höhe (Fax-Normalauflösung 204×98 dpi ≈ 2,1). Unsinnige
+/// Auflösungs-Tags werden ignoriert, statt ein riesiges Bild anzulegen.
+const MAX_STRETCH: f32 = 4.0;
+
+/// RGB-Bild dieser Größe passt in [`MAX_ALLOC`].
+fn check_size(width: u32, height: u32) -> Result<(), String> {
+    if u64::from(width) * u64::from(height) * 3 > MAX_ALLOC {
+        return Err(format!("Seite zu groß ({width}×{height} Pixel)"));
+    }
+    Ok(())
+}
+
 /// Anzahl der Seiten (Bildverzeichnisse).
 pub fn tiff_page_count(path: &Path) -> Result<u32, IngestError> {
     let bytes = read_bytes(path)?;
@@ -83,7 +95,7 @@ fn decode_page(mut bytes: Vec<u8>, index: u32) -> Result<RgbImage, String> {
         t.rational(ifd, TAG_X_RESOLUTION),
         t.rational(ifd, TAG_Y_RESOLUTION),
     ) {
-        (Some(x), Some(y)) if y > 0.0 && x / y > 1.5 => x / y,
+        (Some(x), Some(y)) if y > 0.0 && x / y > 1.5 && x / y <= MAX_STRETCH => x / y,
         _ => 1.0,
     };
     let g4 = first(TAG_COMPRESSION) == Some(4);
@@ -107,6 +119,7 @@ fn decode_page(mut bytes: Vec<u8>, index: u32) -> Result<RgbImage, String> {
         let (Some(w), Some(h), rows, photo) = geometry else {
             return Err("Fax-Seite ohne Breite/Höhe".into());
         };
+        check_size(w, h)?;
         decode_g4(&bytes, &strips, w, h, rows.unwrap_or(h), photo == Some(1))?
     } else {
         bytes[4..8].copy_from_slice(&if le {
@@ -127,6 +140,7 @@ fn decode_page(mut bytes: Vec<u8>, index: u32) -> Result<RgbImage, String> {
         return Ok(img);
     }
     let h = (img.height() as f32 * stretch).round() as u32;
+    check_size(img.width(), h)?;
     Ok(image::imageops::resize(
         &img,
         img.width(),
@@ -291,11 +305,26 @@ mod tests {
         assert!(decode_page(bytes, 2).is_err());
     }
 
-    /// Fax-Eigenheiten: FillOrder 2 (Bits je Byte umgekehrt) und 204×98 dpi. Von Hand gebaut,
-    /// weil der Encoder keine 1-Bit-Bilder schreibt.
-    #[test]
-    fn fax_fill_order_and_half_height() {
-        // 8×2 Pixel, BlackIsZero: erste Zeile nur das linke Pixel schwarz, zweite weiß.
+    /// Einseitiges TIFF aus IFD-Einträgen `(tag, typ, anzahl, wert)`; `tail` folgt direkt auf
+    /// das IFD (Offset 10 + 12 × Einträge + 4).
+    fn hand_tiff(entries: &[(u16, u16, u32, u32)], tail: &[u8]) -> Vec<u8> {
+        let mut b = b"II*\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        b.extend((entries.len() as u16).to_le_bytes());
+        for &(tag, typ, count, value) in entries {
+            b.extend(tag.to_le_bytes());
+            b.extend(typ.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            b.extend(value.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b.extend(tail);
+        b
+    }
+
+    /// 8×2-Fax-Seite (FillOrder 2, BlackIsZero) mit Auflösung `x`/`y` dpi.
+    fn fax_page(x: u32, y: u32) -> Vec<u8> {
+        // erste Zeile nur das linke Pixel schwarz, zweite weiß
         let rows = [0b0111_1111u8, 0xFF].map(u8::reverse_bits);
         let entries: [(u16, u16, u32, u32); 12] = [
             (256, 3, 1, 8),   // Breite
@@ -308,30 +337,81 @@ mod tests {
             (277, 3, 1, 1),   // SamplesPerPixel
             (278, 3, 1, 2),   // RowsPerStrip
             (279, 4, 1, 2),   // StripByteCounts
-            (282, 5, 1, 158), // XResolution -> 204/1
-            (283, 5, 1, 166), // YResolution -> 98/1
+            (282, 5, 1, 158), // XResolution -> Offset 158
+            (283, 5, 1, 166), // YResolution -> Offset 166
         ];
-        let mut b = b"II*\0".to_vec();
-        b.extend(8u32.to_le_bytes());
-        b.extend((entries.len() as u16).to_le_bytes());
-        for (tag, typ, count, value) in entries {
-            b.extend(tag.to_le_bytes());
-            b.extend(typ.to_le_bytes());
-            b.extend(count.to_le_bytes());
-            b.extend(value.to_le_bytes());
+        let mut tail = Vec::new();
+        for v in [x, 1, y, 1] {
+            tail.extend(v.to_le_bytes());
         }
-        b.extend(0u32.to_le_bytes());
-        assert_eq!(b.len(), 158);
-        for v in [204u32, 1, 98, 1] {
-            b.extend(v.to_le_bytes());
-        }
-        b.extend(rows);
+        tail.extend(rows);
+        let b = hand_tiff(&entries, &tail);
+        assert_eq!(b.len(), 176);
+        b
+    }
 
-        let p = decode_page(b, 0).unwrap();
+    /// Fax-Eigenheiten: FillOrder 2 (Bits je Byte umgekehrt) und 204×98 dpi. Von Hand gebaut,
+    /// weil der Encoder keine 1-Bit-Bilder schreibt.
+    #[test]
+    fn fax_fill_order_and_half_height() {
+        let p = decode_page(fax_page(204, 98), 0).unwrap();
         assert_eq!(p.dimensions(), (8, 4));
         assert_eq!(p.get_pixel(0, 0).0, [0, 0, 0]);
         assert_eq!(p.get_pixel(1, 0).0, [255, 255, 255]);
         assert_eq!(p.get_pixel(0, 3).0, [255, 255, 255]);
+    }
+
+    /// Kaputte oder unsinnige Tags: Fehlermeldung statt Panik oder riesiger Speicheranforderung.
+    #[test]
+    fn broken_tags_fail_cleanly() {
+        // Auflösung 1 000 000 × 1 dpi: Streckung wird ignoriert.
+        let p = decode_page(fax_page(1_000_000, 1), 0).unwrap();
+        assert_eq!(p.dimensions(), (8, 2));
+
+        // Fax (G4) mit 60 000 × 60 000 Pixeln: über MAX_ALLOC.
+        let g4 = |w: u32, h: u32| {
+            hand_tiff(
+                &[
+                    (256, 4, 1, w),
+                    (257, 4, 1, h),
+                    (259, 3, 1, 4),  // CCITT G4
+                    (273, 4, 1, 74), // StripOffsets: hinter dem IFD
+                    (279, 4, 1, 4),  // StripByteCounts
+                ],
+                &[0, 0, 0, 0],
+            )
+        };
+        let err = decode_page(g4(60_000, 60_000), 0).unwrap_err();
+        assert!(err.contains("zu groß"), "{err}");
+        // Breiter als ein Fax je sein kann.
+        assert!(decode_page(g4(70_000, 10), 0).is_err());
+
+        // Streifen außerhalb der Datei.
+        let outside = hand_tiff(
+            &[
+                (256, 3, 1, 8),
+                (257, 3, 1, 2),
+                (259, 3, 1, 4),
+                (266, 3, 1, 2),
+                (273, 4, 1, 999_999),
+                (279, 4, 1, 16),
+            ],
+            &[],
+        );
+        assert!(decode_page(outside, 0).is_err());
+
+        // Fax ohne Breite.
+        let no_width = hand_tiff(&[(257, 3, 1, 2), (259, 3, 1, 4)], &[]);
+        assert!(decode_page(no_width, 0).is_err());
+
+        // Unbekannter Tag-Typ und fehlende Daten: image meldet einen Fehler.
+        let garbage = hand_tiff(&[(256, 7, 1, 8), (257, 3, 1, 2)], &[]);
+        assert!(decode_page(garbage, 0).is_err());
+
+        // IFD-Zeiger hinter das Dateiende.
+        let mut dangling = b"II*\0".to_vec();
+        dangling.extend(1000u32.to_le_bytes());
+        assert!(decode_page(dangling, 0).is_err());
     }
 
     #[test]

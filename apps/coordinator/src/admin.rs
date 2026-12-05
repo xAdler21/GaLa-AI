@@ -12,6 +12,7 @@ use axum::routing::{get, post};
 use axum::{Form, Router};
 use chrono::{Duration, Utc};
 use db::settings::ClaudeAccess;
+use db::users::SetDisabled;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ use crate::server_update::{self, RequestError};
 use crate::state::AppState;
 use crate::templates::{
     AuditView, ClaudeView, DashboardTemplate, IndexStatusTemplate, LoginTemplate, MaintenanceView,
-    ReleaseView, UpdateStatusTemplate, UpdateStatusView, UserView, fmt_dt,
+    ReleaseView, SettingsView, UpdateStatusTemplate, UpdateStatusView, UserView, fmt_dt,
 };
 
 pub const COOKIE_NAME: &str = "gala_admin";
@@ -42,6 +43,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/admin/logout", post(logout))
         .route("/admin/maintenance", post(set_maintenance))
         .route("/admin/claude-access", post(set_claude_access))
+        .route("/admin/settings", post(save_settings))
         .route("/admin/update", post(start_update))
         .route("/admin/update/status", get(update_status))
         .route("/admin/index/status", get(index_status_fragment))
@@ -229,7 +231,15 @@ async fn login(
     Form(f): Form<LoginForm>,
 ) -> Response {
     let username = f.username.trim().to_string();
-    if let Some(wait) = state.limiter.blocked(&username, &ip) {
+    // Zu lange Namen gibt es nicht; sie sollen auch keinen Platz im Limiter belegen.
+    if username.chars().count() > auth::MAX_USERNAME_CHARS {
+        return login_error(
+            StatusCode::UNAUTHORIZED,
+            "Benutzername oder Passwort falsch.",
+        );
+    }
+    // Der Versuch zählt schon vor der Prüfung, damit parallele Anfragen die Grenze nicht umgehen.
+    if let Err(wait) = state.limiter.try_begin(&username, &ip) {
         return login_error(
             StatusCode::TOO_MANY_REQUESTS,
             &format!(
@@ -248,15 +258,11 @@ async fn login(
     let hash = user
         .as_ref()
         .map_or_else(|| auth::dummy_hash().to_string(), |u| u.pw_hash.clone());
-    let password = f.password;
-    let password_ok = tokio::task::spawn_blocking(move || auth::verify_password(&password, &hash))
-        .await
-        .unwrap_or(false);
+    let password_ok = auth::verify_password_limited(f.password, hash).await;
 
     let user = match user {
         Some(u) if password_ok && !u.disabled && u.role == "admin" => u,
         _ => {
-            state.limiter.record_failure(&username, &ip);
             db::audit::record(
                 &state.db,
                 None,
@@ -270,7 +276,7 @@ async fn login(
             );
         }
     };
-    state.limiter.clear(&username, &ip);
+    state.limiter.succeeded(&username, &ip);
 
     let token = auth::new_token();
     let expires = Utc::now() + Duration::hours(SESSION_HOURS);
@@ -376,6 +382,10 @@ async fn build_dashboard(
     let users = db::users::list(&state.db).await?;
     let audit = db::audit::recent(&state.db, 50).await?;
     let index = index_status::load(state).await?;
+    let settings = SettingsView {
+        bidder_name: setting_text(state, KEY_BIDDER).await?,
+        min_client_version: setting_text(state, KEY_MIN_CLIENT).await?,
+    };
     Ok(DashboardTemplate {
         username: admin.username.clone(),
         server_version: crate::config::server_version(),
@@ -393,6 +403,7 @@ async fn build_dashboard(
         },
         update: update_view(state),
         index,
+        settings,
         releases: releases
             .into_iter()
             .map(|r| ReleaseView {
@@ -502,6 +513,97 @@ async fn set_claude_access(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Einstellungen (Tabelle `setting`)
+// ---------------------------------------------------------------------------------------------
+
+/// Bieter in Satz 04 der D84 (leer: Satz 04 der D83 bleibt).
+const KEY_BIDDER: &str = "bidder_name";
+/// Ältere Desktop-Apps müssen updaten (leer: keine Mindestversion).
+const KEY_MIN_CLIENT: &str = "min_client_version";
+/// Satz 04 der D84 hat für den Namen Sp. 3–74.
+const BIDDER_MAX: usize = 72;
+
+/// Bietername: getrimmt, ohne Steuerzeichen, höchstens [`BIDDER_MAX`] Zeichen. Leer ist erlaubt.
+pub fn validate_bidder(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.chars().any(char::is_control) {
+        return Err("Der Bietername darf keine Steuerzeichen enthalten.".into());
+    }
+    if s.chars().count() > BIDDER_MAX {
+        return Err(format!(
+            "Der Bietername darf höchstens {BIDDER_MAX} Zeichen haben (Satz 04 der D84)."
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// Mindestversion der App: SemVer wie bei Releases oder leer.
+pub fn validate_min_client(s: &str) -> Result<String, String> {
+    match s.trim() {
+        "" => Ok(String::new()),
+        v => validate_version(v),
+    }
+}
+
+/// Aktueller Text einer String-Einstellung (fehlt sie: leer).
+async fn setting_text(state: &AppState, key: &str) -> Result<String, db::SqlxError> {
+    Ok(db::settings::get_raw(&state.db, key)
+        .await?
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct SettingsForm {
+    #[serde(default)]
+    bidder_name: String,
+    #[serde(default)]
+    min_client_version: String,
+}
+
+async fn save_settings(
+    State(state): State<AppState>,
+    admin: AdminSession,
+    Form(f): Form<SettingsForm>,
+) -> Response {
+    let values = match (
+        validate_bidder(&f.bidder_name),
+        validate_min_client(&f.min_client_version),
+    ) {
+        (Ok(b), Ok(v)) => [(KEY_BIDDER, b), (KEY_MIN_CLIENT, v)],
+        (Err(e), _) | (_, Err(e)) => return fail("einstellungen", &e),
+    };
+    let mut changed = false;
+    for (key, value) in values {
+        match setting_text(&state, key).await {
+            Ok(old) if old == value => continue,
+            Ok(_) => {}
+            Err(e) => return internal_error("Einstellungen", e),
+        }
+        let json = serde_json::Value::String(value.clone());
+        if let Err(e) = db::settings::set_raw(&state.db, key, &json, Some(&admin.username)).await {
+            return internal_error("Einstellungen", e);
+        }
+        db::audit::record(
+            &state.db,
+            Some(admin.user_id),
+            "setting.set",
+            serde_json::json!({ "key": key, "value": value }),
+        )
+        .await;
+        changed = true;
+    }
+    ok(
+        "einstellungen",
+        if changed {
+            "Einstellungen gespeichert."
+        } else {
+            "Keine Änderung."
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
 // Server-Update
 // ---------------------------------------------------------------------------------------------
 
@@ -549,8 +651,10 @@ async fn start_update(
 
     let username = admin.username.clone();
     let r = git_ref.clone();
+    // update.sh beendet den Wartungsmodus am Ende nur, wenn dieses Update ihn eingeschaltet hat;
+    // ein vorher von Hand eingeschalteter bleibt an.
     let result = tokio::task::spawn_blocking(move || {
-        server_update::write_request(&dir, &username, &r, with_maintenance)
+        server_update::write_request(&dir, &username, &r, turned_on)
     })
     .await
     .unwrap_or_else(|e| Err(RequestError::Io(e.to_string())));
@@ -700,22 +804,14 @@ async fn process_upload(
     if signature.is_empty() {
         return Err("Signatur fehlt (Text oder .sig-Datei).".into());
     }
-    if db::releases::get_by_version(&state.db, &version)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
-        return Err(format!("Version {version} existiert bereits."));
-    }
 
     let target_dir = files::safe_release_path(&state.cfg.releases_dir(), &version, &file_name)
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         .ok_or("Unsicherer Pfad.")?;
-    tokio::fs::create_dir_all(&target_dir).await.map_err(io)?;
-    let target = target_dir.join(&file_name);
-    let _ = tokio::fs::remove_file(&target).await;
-    tokio::fs::rename(&tmp_file, &target).await.map_err(io)?;
 
+    // Erst die Zeile (Version ist UNIQUE), dann die Datei: bei parallelen Uploads derselben
+    // Version gewinnt genau einer, und nur er legt Dateien ab. Ein Entwurf ist noch nirgends
+    // sichtbar, die Datei darf also kurz fehlen.
     let rec = db::releases::NewRelease {
         version: &version,
         platform: PLATFORM,
@@ -724,14 +820,24 @@ async fn process_upload(
         notes: up.notes.trim(),
         created_by: Some(&admin.username),
     };
-    if let Err(e) = db::releases::insert(&state.db, &rec).await {
-        let _ = tokio::fs::remove_dir_all(&target_dir).await;
-        return Err(if db::is_unique_violation(&e) {
+    let rel = db::releases::insert(&state.db, &rec).await.map_err(|e| {
+        if db::is_unique_violation(&e) {
             format!("Version {version} existiert bereits.")
         } else {
             tracing::error!(error = %e, "Release nicht speicherbar");
             "Release konnte nicht gespeichert werden.".into()
-        });
+        }
+    })?;
+    let target = target_dir.join(&file_name);
+    let moved = async {
+        tokio::fs::create_dir_all(&target_dir).await?;
+        let _ = tokio::fs::remove_file(&target).await;
+        tokio::fs::rename(&tmp_file, &target).await
+    }
+    .await;
+    if let Err(e) = moved {
+        let _ = db::releases::delete(&state.db, rel.id).await;
+        return Err(io(e));
     }
     db::audit::record(
         &state.db,
@@ -870,7 +976,7 @@ struct NewUserForm {
 /// Erlaubte Benutzernamen: 1–64 Zeichen, Buchstaben/Ziffern und `. _ - @`.
 pub fn valid_username(u: &str) -> bool {
     !u.is_empty()
-        && u.chars().count() <= 64
+        && u.chars().count() <= auth::MAX_USERNAME_CHARS
         && u.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
@@ -945,20 +1051,13 @@ async fn change_disabled(
         Ok(None) => return fail("users", "Benutzer nicht gefunden."),
         Err(e) => return internal_error("Benutzer", e),
     };
-    if disabled && user.role == "admin" && !user.disabled {
-        match db::users::count_active_admins(&state.db).await {
-            Ok(n) if n <= 1 => {
-                return fail(
-                    "users",
-                    "Der letzte aktive Admin kann nicht gesperrt werden.",
-                );
-            }
-            Ok(_) => {}
-            Err(e) => return internal_error("Benutzer", e),
-        }
-    }
     match db::users::set_disabled(&state.db, id, disabled).await {
-        Ok(_) => {
+        Ok(SetDisabled::LastAdmin) => fail(
+            "users",
+            "Der letzte aktive Admin kann nicht gesperrt werden.",
+        ),
+        Ok(SetDisabled::NotFound) => fail("users", "Benutzer nicht gefunden."),
+        Ok(SetDisabled::Changed) => {
             db::audit::record(
                 &state.db,
                 Some(admin.user_id),
@@ -1163,6 +1262,24 @@ mod tests {
             "1.2.3/x",
         ] {
             assert!(validate_version(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn settings_validation() {
+        assert_eq!(
+            validate_bidder("  Muster GaLaBau GmbH ").unwrap(),
+            "Muster GaLaBau GmbH"
+        );
+        assert_eq!(validate_bidder("").unwrap(), "");
+        assert!(validate_bidder("a\nb").is_err());
+        assert!(validate_bidder("a\u{7}b").is_err());
+        assert!(validate_bidder(&"ä".repeat(72)).is_ok());
+        assert!(validate_bidder(&"ä".repeat(73)).is_err());
+        assert_eq!(validate_min_client(" 0.1.6 ").unwrap(), "0.1.6");
+        assert_eq!(validate_min_client("  ").unwrap(), "");
+        for bad in ["0.1", "v0.1.6", "neu", "0.1.6+x"] {
+            assert!(validate_min_client(bad).is_err(), "{bad}");
         }
     }
 

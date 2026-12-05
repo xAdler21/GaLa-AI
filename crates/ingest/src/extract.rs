@@ -243,7 +243,9 @@ fn has_text(p: &lv_model::Position) -> bool {
 
 /// Eigene D84-Abgaben enthalten nur Preissätze. Die Texte stehen in der Ausschreibung
 /// (D83/X83) im selben Projektordner: Gesucht wird im Ordner der Datei und eine Ebene darüber;
-/// passend ist die erste GAEB-Datei mit Texten, die alle OZ der Abgabe enthält.
+/// passend ist die erste GAEB-Datei mit Texten, die alle OZ der Abgabe enthält und deren Mengen
+/// zu den Preisen passen (Menge × EP ≈ GP). Gleiche OZ haben viele LVs; eine Ebene höher liegt
+/// oft der ganze Jahresordner.
 fn fill_texts_from_siblings(path: &Path, lv: &mut lv_model::Lv) {
     if lv.positions().all(has_text) {
         return;
@@ -265,7 +267,7 @@ fn fill_texts_from_siblings(path: &Path, lv: &mut lv_model::Lv) {
             .filter(|p| has_text(p))
             .filter_map(|p| Some((p.oz.value.as_ref()?, p)))
             .collect();
-        if !ozs.iter().all(|oz| by_oz.contains_key(oz)) {
+        if !ozs.iter().all(|oz| by_oz.contains_key(oz)) || !quantities_fit(lv, &by_oz) {
             continue;
         }
         for p in lv.positions_mut() {
@@ -289,6 +291,36 @@ fn fill_texts_from_siblings(path: &Path, lv: &mut lv_model::Lv) {
     }
 }
 
+/// Mengen der Ausschreibung gegen die Preise der Abgabe: Bei mindestens 80 % der Positionen
+/// mit EP und GP muss Menge × EP den GP treffen (1 %, mindestens 5 Cent). Ohne prüfbare
+/// Position (keine GP) wird der Kandidat angenommen.
+fn quantities_fit(
+    lv: &lv_model::Lv,
+    by_oz: &std::collections::HashMap<&lv_model::Oz, &lv_model::Position>,
+) -> bool {
+    use lv_model::Decimal;
+    let (mut checked, mut ok) = (0usize, 0usize);
+    for p in lv.positions() {
+        let (Some(oz), Some(ep), Some(gp)) = (p.oz.value.as_ref(), p.ep.value, p.gp.value) else {
+            continue;
+        };
+        if ep <= Decimal::ZERO || gp <= Decimal::ZERO {
+            continue;
+        }
+        checked += 1;
+        let Some(menge) = by_oz.get(oz).and_then(|s| s.menge.value) else {
+            continue;
+        };
+        let tolerance = (gp * Decimal::new(1, 2)).max(Decimal::new(5, 2));
+        // Fremddaten aus dem XML: Überlauf (Menge × EP > ~7,9e28) zählt als nicht passend.
+        let diff = menge.checked_mul(ep).and_then(|v| v.checked_sub(gp));
+        if diff.is_some_and(|d| d.abs() <= tolerance) {
+            ok += 1;
+        }
+    }
+    checked == 0 || ok * 5 >= checked * 4
+}
+
 /// GAEB-Dateien neben `path` (Ordner und Unterordner), dann eine Ebene höher; ohne `path`.
 fn sibling_gaeb_files(path: &Path) -> Vec<std::path::PathBuf> {
     // shortcut: höchstens 200 Kandidaten, damit ein riesiger Ordner den Worker nicht aufhält.
@@ -300,8 +332,10 @@ fn sibling_gaeb_files(path: &Path) -> Vec<std::path::PathBuf> {
     ];
     for (dir, depth) in ancestors {
         let Some(dir) = dir else { continue };
+        // Sortiert: sonst entscheidet die Verzeichnisreihenfolge des NAS über den Kandidaten.
         let mut found: Vec<_> = walkdir::WalkDir::new(dir)
             .max_depth(depth)
+            .sort_by_file_name()
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
@@ -384,8 +418,27 @@ fn collect_nodes(nodes: &[Node], out: &mut Vec<String>) {
     }
 }
 
-/// Text/Markdown: UTF-8, sonst Windows-1252.
+/// Größere Textdateien (Logs, Exporte) werden nicht gelesen: Speicher und kaum Nutzen.
+const MAX_TEXT_BYTES: u64 = 50 << 20;
+
+/// Text/Markdown: Kodierung siehe [`decode_text`].
 pub fn extract_text(path: &Path) -> Result<Vec<PageText>, IngestError> {
+    let size = std::fs::metadata(path)
+        .map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if size > MAX_TEXT_BYTES {
+        return Err(IngestError::Extract {
+            path: path.to_path_buf(),
+            message: format!(
+                "Textdatei mit {} MB ist zu groß (höchstens {} MB), übersprungen",
+                size >> 20,
+                MAX_TEXT_BYTES >> 20
+            ),
+        });
+    }
     Ok(vec![PageText {
         page: None,
         text: decode_text(&read_bytes(path)?),
@@ -399,13 +452,17 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, IngestError> {
     })
 }
 
-/// UTF-8 (mit/ohne BOM); bei ungültigem UTF-8 Windows-1252.
+/// Kodierung laut BOM (UTF-8, UTF-16 LE/BE); ohne BOM UTF-8, bei ungültigem UTF-8
+/// Windows-1252. NUL-Zeichen werden entfernt (Postgres-Text erlaubt sie nicht).
 pub fn decode_text(bytes: &[u8]) -> String {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
-    }
+    let text = match encoding_rs::Encoding::for_bom(bytes) {
+        Some((enc, bom)) => enc.decode_without_bom_handling(&bytes[bom..]).0,
+        None => match std::str::from_utf8(bytes) {
+            Ok(s) => s.into(),
+            Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0,
+        },
+    };
+    text.replace('\0', "")
 }
 
 #[cfg(test)]
@@ -443,6 +500,34 @@ mod tests {
     fn decodes_utf8_bom_and_cp1252() {
         assert_eq!(decode_text(b"\xEF\xBB\xBFGr\xC3\xBCn"), "Grün");
         assert_eq!(decode_text(b"Gr\xFCn"), "Grün");
+    }
+
+    /// UTF-16 (Windows-Editor „Unicode“) und NUL-Bytes führten zu Postgres-Fehler 22021.
+    #[test]
+    fn decodes_utf16_bom_and_drops_nul() {
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("Grün\r\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_text(&le), "Grün\r\n");
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("Grün".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_text(&be), "Grün");
+        assert_eq!(decode_text(b"a\0b\0"), "ab");
+        assert_eq!(decode_text(b"Gr\xFC\0n"), "Grün");
+    }
+
+    #[test]
+    fn huge_text_file_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("riesig.txt");
+        let f = std::fs::File::create(&p).unwrap();
+        // Dünn besetzte Datei: belegt keinen Platz.
+        f.set_len(MAX_TEXT_BYTES + 1).unwrap();
+        let err = extract_text(&p).unwrap_err();
+        assert!(err.to_string().contains("zu groß"), "{err}");
     }
 
     #[test]
@@ -541,8 +626,9 @@ mod tests {
             &offer,
             d90(&[
                 head84,
-                "2301010001  0000004550  000000568750",
-                "2301010002  0000012000  000000120000",
+                // GP = Menge der Ausschreibung × EP (12,5 × 45,50; 1 × 120,00)
+                "2301010001  0000004550  000000056875",
+                "2301010002  0000012000  000000012000",
                 "99",
             ]),
         )
@@ -552,6 +638,80 @@ mod tests {
         assert_eq!(rows[0].kurztext, "Betonpflaster verlegen");
         assert_eq!(rows[0].menge.as_deref(), Some("12.500"));
         assert_eq!(rows[1].art, "bedarf");
+    }
+
+    /// Eine Ebene höher liegt oft der ganze Jahresordner: eine fremde Ausschreibung mit gleichen
+    /// OZ (alphabetisch zuerst) darf ihre Texte nicht hergeben, wenn die Mengen nicht passen.
+    #[test]
+    fn offer_ignores_foreign_tender_with_same_oz() {
+        let head83 = "00        83                                                  1122PPPPI90";
+        let head84 = "00        84                                                  1122PPPPI90";
+        let project = tempfile::tempdir().unwrap();
+        let foreign = project.path().join("01_Anderes Projekt");
+        let lv_dir = project.path().join("02_LV");
+        let abgabe_dir = project.path().join("03_Abgabe");
+        for d in [&foreign, &lv_dir, &abgabe_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            foreign.join("Ausschreibung.d83"),
+            d90(&[
+                head83,
+                "2101010001 NNN         00000099000m2",
+                "25Fremder Text",
+                "2101010002 NNN         00000007000St",
+                "25Fremde Rinne",
+                "99",
+            ]),
+        )
+        .unwrap();
+        std::fs::write(
+            lv_dir.join("Ausschreibung.d83"),
+            d90(&[
+                head83,
+                "2101010001 NNN         00000012500m2",
+                "25Betonpflaster verlegen",
+                "2101010002 NEN         00000001000St",
+                "25Rinne",
+                "99",
+            ]),
+        )
+        .unwrap();
+        let offer = abgabe_dir.join("LA0001A.d84");
+        std::fs::write(
+            &offer,
+            d90(&[
+                head84,
+                "2301010001  0000004550  000000056875",
+                "2301010002  0000012000  000000012000",
+                "99",
+            ]),
+        )
+        .unwrap();
+        let (_, rows) = extract_gaeb_with_prices(&offer).unwrap();
+        let texts: Vec<_> = rows.iter().map(|r| r.kurztext.as_str()).collect();
+        assert_eq!(texts, ["Betonpflaster verlegen", "Rinne"]);
+    }
+
+    /// Kaputte Nachbardatei mit absurder Menge: kein Überlauf-Panic, Kandidat passt nur nicht.
+    #[test]
+    fn quantities_fit_survives_overflow() {
+        use lv_model::{Decimal, Field, Lv, LvSource, Node, Oz, Position};
+        let oz = Oz::parse("01.01.0001").unwrap();
+        let mut offer = Position::new(oz.clone(), "x");
+        offer.ep = Field::certain(Decimal::from(10u64.pow(15)));
+        offer.gp = Field::certain(Decimal::new(100, 0));
+        let lv = Lv {
+            name: "x".into(),
+            source: LvSource::Manual,
+            currency: "EUR".into(),
+            oz_mask: None,
+            nodes: vec![Node::Position(Box::new(offer))],
+        };
+        let mut tender = Position::new(oz.clone(), "x");
+        tender.menge = Field::certain(Decimal::MAX);
+        let by_oz = std::collections::HashMap::from([(&oz, &tender)]);
+        assert!(!quantities_fit(&lv, &by_oz));
     }
 
     #[test]

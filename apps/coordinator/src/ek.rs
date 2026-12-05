@@ -156,6 +156,12 @@ pub async fn run(
 /// Ein Beleg. `Ok(false)`: nichts mehr zu tun. `Err`: LLM oder Datenbank nicht erreichbar,
 /// der Beleg bleibt offen.
 async fn step(pool: &db::PgPool, llm: &LlmClient, activity: &ChatActivity) -> anyhow::Result<bool> {
+    // Vor der Prüfung erzeugen: ein Chat, der danach beginnt, bricht das Lesen sicher ab;
+    // einer, der davor begann, zeigt `busy`.
+    let chat_started = activity.started();
+    if activity.busy(CHAT_QUIET) {
+        return Ok(true);
+    }
     let Some(doc) = db::ek::next_candidate(pool, MAX_CHARS).await? else {
         return Ok(false);
     };
@@ -166,7 +172,7 @@ async fn step(pool: &db::PgPool, llm: &LlmClient, activity: &ChatActivity) -> an
     let started = std::time::Instant::now();
     let result = tokio::select! {
         r = read_one(llm, &doc) => r,
-        () = activity.started() => {
+        () = chat_started => {
             tracing::info!(beleg = %doc.rel_path, "EK-Preise: Chat hat Vorrang, Beleg später");
             return Ok(true);
         }
