@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 lv-model.workspace = true
+pricing.workspace = true
 serde.workspace = true
 uuid.workspace = true
 chrono.workspace = true

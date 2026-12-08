@@ -19,6 +19,7 @@ export.workspace = true
 gaeb.workspace = true
 llm.workspace = true
 lv-model.workspace = true
+pricing.workspace = true
 retrieval.workspace = true
 serde.workspace = true
 serde_json.workspace = true

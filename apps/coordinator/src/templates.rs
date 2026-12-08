@@ -55,6 +55,18 @@ pub struct SettingsView {
     pub min_client_version: String,
 }
 
+/// Preis-Engine: Baupreisindex zum Bearbeiten und aktuelle Stellschrauben.
+pub struct PriceEngineView {
+    pub label: String,
+    /// Eine Zeile je Quartal, z. B. `Q1/2024 118,4`.
+    pub values_text: String,
+    pub quarters: usize,
+    /// Letztes Quartal mit Wert, z. B. `Q2/2026: 152,1`.
+    pub latest: Option<String>,
+    /// Stellschrauben als Text; `None`: Standardwerte.
+    pub params: Option<String>,
+}
+
 pub struct ReleaseView {
     pub id: String,
     pub version: String,
@@ -179,6 +191,7 @@ pub struct DashboardTemplate {
     pub update: UpdateStatusView,
     pub index: IndexStatusView,
     pub settings: SettingsView,
+    pub price_engine: PriceEngineView,
     pub releases: Vec<ReleaseView>,
     pub users: Vec<UserView>,
     pub audit: Vec<AuditView>,
@@ -278,6 +291,13 @@ mod tests {
                 bidder_name: "Muster <GaLaBau>".into(),
                 min_client_version: "0.1.6".into(),
             },
+            price_engine: PriceEngineView {
+                label: "Landschaftsbau".into(),
+                values_text: "Q1/2024 118,4".into(),
+                quarters: 1,
+                latest: Some("Q1/2024: 118,4".into()),
+                params: None,
+            },
             releases: vec![],
             users: vec![],
             audit: vec![],
@@ -293,6 +313,9 @@ mod tests {
         assert!(html.contains("zeile &lt;1&gt;") || html.contains("zeile &#60;1&#62;"));
         assert!(html.contains("Dokumenten-Index"));
         assert!(html.contains("/admin/index/status"));
+        assert!(html.contains("action=\"/admin/price-index\""));
+        assert!(html.contains("Q1/2024 118,4</textarea>"));
+        assert!(html.contains("Standardwerte"));
     }
 
     fn sample_index() -> IndexStatusView {

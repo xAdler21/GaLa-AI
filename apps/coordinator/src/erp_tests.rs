@@ -661,3 +661,147 @@ async fn company_users_and_price_search() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     drop(kalk.pool);
 }
+
+/// Preis-Engine über HTTP: ein abgegebenes Angebot wird zur Referenz für andere Angebote, nie für
+/// sich selbst; Preisänderungen und Statuswechsel gleichen die Historie ab.
+#[tokio::test]
+async fn own_offers_become_price_references() {
+    let Some(api) = Api::new("kalkulator").await else {
+        return;
+    };
+    let import = || LvImportRequest {
+        file_name: "kita.x83".into(),
+        data_base64: B64.encode(KITA),
+        project_id: None,
+    };
+    let a: LvDetail = api.ok(Method::POST, "/api/v1/lvs", Some(&import())).await;
+    let b: LvDetail = api.ok(Method::POST, "/api/v1/lvs", Some(&import())).await;
+    let (a_id, b_id) = (a.summary.id, b.summary.id);
+    let pos =
+        a.lv.positions()
+            .find(|p| p.kurztext.value.is_some() && p.oz.value.is_some())
+            .unwrap();
+    let oz = pos.oz.value.clone().unwrap();
+    let set_ep = |revision: i32, ep: &str| PriceUpdateRequest {
+        revision,
+        prices: vec![PriceEntry {
+            oz: oz.clone(),
+            ep: Some(ep.parse().unwrap()),
+        }],
+    };
+    let priced: LvDetail = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/lvs/{a_id}/prices"),
+            Some(&set_ep(a.summary.revision, "13.37")),
+        )
+        .await;
+    let refs_of = |s: &[api_types::client::PriceSuggestion]| -> Vec<api_types::client::PriceRef> {
+        s.iter()
+            .find(|s| s.oz == oz)
+            .map(|s| s.refs.clone())
+            .unwrap_or_default()
+    };
+    let mine = |refs: &[api_types::client::PriceRef], ep: &str| {
+        refs.iter()
+            .any(|r| r.ep == ep.parse::<Decimal>().unwrap() && r.own_status.is_some())
+    };
+    // Entwurf: noch keine Referenz.
+    let s: Vec<api_types::client::PriceSuggestion> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/lvs/{b_id}/suggestions"),
+            NONE,
+        )
+        .await;
+    assert!(!mine(&refs_of(&s), "13.37"));
+
+    let mut meta = LvMetaUpdate {
+        name: format!("Kita {} A", api.tag),
+        project_id: None,
+        status: LvStatus::Abgegeben,
+        due_at: None,
+        discount_pct: Decimal::ZERO,
+        notes: String::new(),
+        assign_offer_nr: false,
+    };
+    let _: LvSummary = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/lvs/{a_id}/meta"),
+            Some(&meta),
+        )
+        .await;
+    let s: Vec<api_types::client::PriceSuggestion> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/lvs/{b_id}/suggestions"),
+            NONE,
+        )
+        .await;
+    let refs = refs_of(&s);
+    assert!(mine(&refs, "13.37"), "{refs:?}");
+    let r = refs.iter().find(|r| r.own_status.is_some()).unwrap();
+    assert_eq!(r.own_status, Some(LvStatus::Abgegeben));
+    assert!(r.key.starts_with('p'));
+    assert!(r.lv_name.contains(&meta.name), "{}", r.lv_name);
+    // Die Oberfläche rechnet mit denselben Eingaben.
+    let info: api_types::client::PriceEngineInfo =
+        api.ok(Method::GET, "/api/v1/prices/engine", NONE).await;
+    let query = pricing::Query::from_position(pos, info.stichtag).unwrap();
+    let cands: Vec<pricing::Candidate> = refs.iter().map(|r| r.candidate()).collect();
+    let p = pricing::propose(&query, &cands, &info.index, &info.params, &[]);
+    assert!(p.ep.is_some());
+    // Sich selbst schlägt A nicht vor.
+    let s: Vec<api_types::client::PriceSuggestion> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/lvs/{a_id}/suggestions"),
+            NONE,
+        )
+        .await;
+    assert!(!mine(&refs_of(&s), "13.37"));
+
+    // Neuer Preis im abgegebenen Angebot: Historie zieht nach.
+    let _: LvDetail = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/lvs/{a_id}/prices"),
+            Some(&set_ep(priced.summary.revision, "14.11")),
+        )
+        .await;
+    let s: Vec<api_types::client::PriceSuggestion> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/lvs/{b_id}/suggestions"),
+            NONE,
+        )
+        .await;
+    let refs = refs_of(&s);
+    assert!(mine(&refs, "14.11") && !mine(&refs, "13.37"), "{refs:?}");
+
+    // Zurückgezogen: keine Referenz mehr.
+    meta.status = LvStatus::Zurueckgezogen;
+    let _: LvSummary = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/lvs/{a_id}/meta"),
+            Some(&meta),
+        )
+        .await;
+    let s: Vec<api_types::client::PriceSuggestion> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/lvs/{b_id}/suggestions"),
+            NONE,
+        )
+        .await;
+    assert!(!mine(&refs_of(&s), "14.11"));
+
+    for id in [a_id, b_id] {
+        let (s, _) = api
+            .raw(Method::DELETE, &format!("/api/v1/lvs/{id}"), None)
+            .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+}

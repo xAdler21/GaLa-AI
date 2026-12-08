@@ -167,6 +167,7 @@ pub struct FolderEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PriceRef {
     pub id: i64,
+    /// Pfad im Archiv; bei eigenen Angeboten der App „Angebot <Nummer> <Name>“.
     pub rel_path: String,
     pub lv_name: String,
     /// GAEB-Phase: 84 Angebot, 85 Nebenangebot, 86 Auftrag.
@@ -247,12 +248,14 @@ impl PgVectorStore {
         let rows = sqlx::query(
             "SELECT * FROM ( \
                  SELECT DISTINCT ON (p.kurztext, p.ep, p.einheit) \
-                        p.id, d.rel_path, p.lv_name, p.phase, p.oz, p.kurztext, p.menge::text AS menge, \
-                        p.einheit, p.ep::text AS ep, to_char(d.mtime, 'DD.MM.YYYY') AS datum, d.mtime, \
+                        p.id, coalesce(d.rel_path, 'Angebot ' || p.lv_name) AS rel_path, p.lv_name, \
+                        p.phase, p.oz, p.kurztext, p.menge::text AS menge, p.einheit, p.ep::text AS ep, \
+                        to_char(coalesce(p.offer_date, d.mtime::date), 'DD.MM.YYYY') AS datum, \
+                        coalesce(p.offer_date, d.mtime::date) AS mtime, \
                         word_similarity($1, p.kurztext)::float4 AS sim \
-                 FROM price_ref p JOIN document d ON d.id = p.document_id \
+                 FROM price_ref p LEFT JOIN document d ON d.id = p.document_id \
                  WHERE $1 <% p.kurztext \
-                 ORDER BY p.kurztext, p.ep, p.einheit, d.mtime DESC \
+                 ORDER BY p.kurztext, p.ep, p.einheit, mtime DESC \
              ) u ORDER BY sim DESC, mtime DESC LIMIT $2",
         )
         .bind(query)

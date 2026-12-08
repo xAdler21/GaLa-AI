@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 api-types = { path = "../../../crates/api-types" }
 lv-model = { path = "../../../crates/lv-model" }
+pricing = { path = "../../../crates/pricing" }
 console_error_panic_hook = "0.1.7"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }

@@ -263,6 +263,17 @@ bid_outcome(lv_id, status, our_total, winner_total, rank)
 
 `pricing-core` läuft als WASM im Client. Ab- und Anwählen von Referenzen rechnet sofort neu, ohne Server-Roundtrip.
 
+**Stand der Umsetzung (M4, Dezember 2026).** Umgesetzt im Crate `crates/pricing` (rein rechnend, läuft auf dem Server und als WASM in der Desktop-App):
+- Kandidaten kommen aus `price_ref` per Trigramm-Ähnlichkeit (`pg_trgm`), je Position 30. Dense-/Sparse-Suche und Reranker gibt es für Preise noch nicht.
+- Attribute nur per Regeln (Maße, Dicke, Körnung, Betonklasse, Pflanzqualität, Material …), kein LLM. Kritischer Widerspruch im Kurztext schließt aus, im Langtext und bei weichen Attributen gibt es Abzug.
+- Einheiten: umrechenbare Einheiten (kg ↔ t, cm ↔ m) mit Faktor, t ↔ m³ nur mit Dichte (ausgeschlossen), sonst ausgeschlossen.
+- Index: ein einziger Baupreisindex, im Admin-Panel von Hand gepflegt (Setting `price_index`). Kein GENESIS-Sync, kein Mischindex.
+- Mengeneffekt `f_qty = (q_neu/q_alt)^(β−1)` mit einem β für alle (begrenzt auf [0,85; 1,0], Verhältnis auf 1/20–20). Bei Stunden-, Tages- und Mietsätzen und Pauschalen gibt es keinen Mengeneffekt.
+- Gewichte `softmax(s/τ) · 0,5^(Alter/Halbwertszeit) · Quelle` (Auftrag > Angebot > Nebenangebot, eigene Angebote nach Status). Referenzen unter 5 % des stärksten Gewichts zählen nicht.
+- Lernen: Eigene Angebote mit Status abgegeben, beauftragt oder verloren gehen sofort in die Preis-Historie ein. Abwahlen wirken nur im Moment (keine Hard Negatives, keine Kalibrierung, keine Overrides-Tabelle).
+- Backtest ohne Datenleck (`coordinator backtest`): je Position nur frühere Preise aus anderen Dokumenten. Grid-Search über b, τ und die Halbwertszeit (`--tune`), Ergebnis als Setting `price_params` (`--save`).
+- Der Aufgliederungsmodus folgt mit M6.
+
 ---
 
 ## C. Jobs, GPU-Scheduling und Live-Transparenz
@@ -425,7 +436,7 @@ Jeder Meilenstein ist für sich durchgängig nutzbar.
 | **M1** | GAEB-X83/D83-Import → LV-Tabelle (Leptos) → EP manuell → Export als X84/Excel. Dazu Job-Framework, SSE-Events und Login. | Erste echte Angebote per GAEB |
 | **M2** | PDF-Import mit Textebene: Regel-Parser, Live-Vorschau, Review-UI mit Bbox-Overlay. Golden-Corpus aus PDF+X83-Paaren. Tauri-Desktop-Hülle. PDF-Angebot (typst). | Digitale PDF-LVs, alle drei Ausgabeformate |
 | **M3** | Scan-OCR im GPU-Worker, VLM für Handschrift, **Backfill des Altbestands** mit Preis-Review-Queue (Ausschnitt + Wert, Bestätigung per Tastatur, sortiert nach Preiswirkung). Destatis-Index-Sync. | Historische Datenbasis steht |
-| **M4** | Preis-Engine im EP-Modus: Hybrid-Retrieval, Index, Mengeneffekt, Erklär-UI, Overrides, Backtest-Gate. | **Automatische Preisvorschläge** |
+| **M4** | Preis-Engine im EP-Modus: Hybrid-Retrieval, Index, Mengeneffekt, Erklär-UI, Overrides, Backtest-Gate. Umgesetzt mit Vereinfachungen (siehe „Stand der Umsetzung“ unter B). | **Automatische Preisvorschläge** |
 | **M5** | LLM-Phase und GPU-Arbiter vollständig: Struktur-Fallback, Attribut-/Material-Extraktion, Lieferanten-Stammdaten, Anfrage-Dokumente (`documents_only`). | Materialbedarf und Anfragen aus dem LV |
 | **M6** | SMTP-Versand nach Freigabe, IMAP-Rücklauf, Angebots-Parsing, Preis-Cache mit Gültigkeit → **Aufgliederungsmodus**. | Geschlossener Anfrage-Kreislauf |
 | **M7** | `auto_send` hinter Feature-Flag, Kalibrierung, Lernen aus Gewonnen/Verloren, Layout-Template-Cache, Feinschliff der Performance. | Vollautomatik |

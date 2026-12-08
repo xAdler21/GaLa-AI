@@ -13,6 +13,7 @@ members = [
     "crates/retrieval",
     "crates/ingest",
     "crates/chat",
+    "crates/pricing",
     "apps/bench",
     "apps/coordinator",
     "apps/worker",
@@ -42,6 +43,7 @@ llm = { path = "crates/llm" }
 retrieval = { path = "crates/retrieval" }
 ingest = { path = "crates/ingest" }
 chat = { path = "crates/chat" }
+pricing = { path = "crates/pricing" }
 
 # Basis
 serde = { version = "1", features = ["derive"] }

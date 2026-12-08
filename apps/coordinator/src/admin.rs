@@ -25,7 +25,8 @@ use crate::server_update::{self, RequestError};
 use crate::state::AppState;
 use crate::templates::{
     AuditView, ClaudeView, DashboardTemplate, IndexStatusTemplate, LoginTemplate, MaintenanceView,
-    ReleaseView, SettingsView, UpdateStatusTemplate, UpdateStatusView, UserView, fmt_dt,
+    PriceEngineView, ReleaseView, SettingsView, UpdateStatusTemplate, UpdateStatusView, UserView,
+    fmt_dt,
 };
 
 pub const COOKIE_NAME: &str = "gala_admin";
@@ -44,6 +45,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/admin/maintenance", post(set_maintenance))
         .route("/admin/claude-access", post(set_claude_access))
         .route("/admin/settings", post(save_settings))
+        .route("/admin/price-index", post(save_price_index))
         .route("/admin/update", post(start_update))
         .route("/admin/update/status", get(update_status))
         .route("/admin/index/status", get(index_status_fragment))
@@ -386,6 +388,7 @@ async fn build_dashboard(
         bidder_name: setting_text(state, KEY_BIDDER).await?,
         min_client_version: setting_text(state, KEY_MIN_CLIENT).await?,
     };
+    let price_engine = price_engine_view(state).await?;
     Ok(DashboardTemplate {
         username: admin.username.clone(),
         server_version: crate::config::server_version(),
@@ -404,6 +407,7 @@ async fn build_dashboard(
         update: update_view(state),
         index,
         settings,
+        price_engine,
         releases: releases
             .into_iter()
             .map(|r| ReleaseView {
@@ -600,6 +604,148 @@ async fn save_settings(
         } else {
             "Keine Änderung."
         },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preis-Engine: Baupreisindex
+// ---------------------------------------------------------------------------------------------
+
+/// Höchstens so viele Quartale (100 Jahre).
+const INDEX_MAX_QUARTERS: usize = 400;
+
+/// Liest den Baupreisindex aus dem Formular: eine Zeile je Quartal, Quartal und Wert getrennt
+/// durch Leerzeichen, Tab oder Semikolon (`2024Q1 118,4`, `Q1/2024;118,4`). Leere Zeilen und
+/// Zeilen mit `#` zählen nicht.
+pub fn parse_price_index(label: &str, text: &str) -> Result<pricing::PriceIndex, String> {
+    let label = label.trim();
+    if label.chars().any(char::is_control) || label.chars().count() > 100 {
+        return Err("Die Bezeichnung darf höchstens 100 Zeichen ohne Steuerzeichen haben.".into());
+    }
+    let mut werte = std::collections::BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let nr = i + 1;
+        let (q, v) = line
+            .rsplit_once(|c: char| c.is_whitespace() || c == ';')
+            .ok_or_else(|| format!("Zeile {nr}: Quartal und Wert fehlen (z. B. 2024Q1 118,4)."))?;
+        let q = q.trim().trim_end_matches(';').trim();
+        let quartal = pricing::Quartal::parse(q).ok_or_else(|| {
+            format!("Zeile {nr}: Quartal „{q}“ nicht erkannt (z. B. 2024Q1 oder Q1/2024).")
+        })?;
+        let wert: f64 = v
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .ok()
+            .filter(|w: &f64| w.is_finite() && *w > 0.0 && *w < 10_000.0)
+            .ok_or_else(|| format!("Zeile {nr}: Wert „{}“ ist keine positive Zahl.", v.trim()))?;
+        if werte.insert(quartal, wert).is_some() {
+            return Err(format!("Zeile {nr}: {quartal} steht doppelt."));
+        }
+    }
+    if werte.len() > INDEX_MAX_QUARTERS {
+        return Err(format!("Höchstens {INDEX_MAX_QUARTERS} Quartale."));
+    }
+    Ok(pricing::PriceIndex {
+        label: if label.is_empty() {
+            "Baupreisindex".to_string()
+        } else {
+            label.to_string()
+        },
+        werte,
+    })
+}
+
+fn de_num(x: f64) -> String {
+    let s = format!("{x}");
+    s.replace('.', ",")
+}
+
+async fn price_engine_view(state: &AppState) -> Result<PriceEngineView, db::SqlxError> {
+    let index = db::settings::get_or_default::<pricing::PriceIndex>(
+        &state.db,
+        crate::price_engine::KEY_INDEX,
+    )
+    .await?;
+    let params = db::settings::get_raw(&state.db, crate::price_engine::KEY_PARAMS)
+        .await?
+        .and_then(|v| serde_json::from_value::<pricing::Params>(v).ok())
+        .map(|p| {
+            format!(
+                "a={} b={} c={} d={} e={} τ={} β={} Halbwertszeit {} J.",
+                p.a, p.b, p.c, p.d, p.e, p.tau, p.beta, p.halbwertszeit_jahre
+            )
+        });
+    Ok(PriceEngineView {
+        label: index.label.clone(),
+        values_text: index
+            .werte
+            .iter()
+            .map(|(q, v)| format!("{q} {}", de_num(*v)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        quarters: index.werte.len(),
+        latest: index
+            .werte
+            .iter()
+            .next_back()
+            .map(|(q, v)| format!("{q}: {}", de_num(*v))),
+        params,
+    })
+}
+
+#[derive(Deserialize)]
+struct PriceIndexForm {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    values: String,
+}
+
+async fn save_price_index(
+    State(state): State<AppState>,
+    admin: AdminSession,
+    Form(f): Form<PriceIndexForm>,
+) -> Response {
+    let index = match parse_price_index(&f.label, &f.values) {
+        Ok(i) => i,
+        Err(e) => return fail("preis-engine", &e),
+    };
+    let json = match serde_json::to_value(&index) {
+        Ok(j) => j,
+        Err(e) => return internal_error("Baupreisindex", e),
+    };
+    if let Err(e) = db::settings::set_raw(
+        &state.db,
+        crate::price_engine::KEY_INDEX,
+        &json,
+        Some(&admin.username),
+    )
+    .await
+    {
+        return internal_error("Baupreisindex", e);
+    }
+    db::audit::record(
+        &state.db,
+        Some(admin.user_id),
+        "setting.set",
+        serde_json::json!({
+            "key": crate::price_engine::KEY_INDEX,
+            "label": index.label,
+            "quarters": index.werte.len(),
+        }),
+    )
+    .await;
+    ok(
+        "preis-engine",
+        &format!(
+            "Baupreisindex mit {} Quartalen gespeichert.",
+            index.werte.len()
+        ),
     )
 }
 
@@ -1158,6 +1304,35 @@ async fn set_user_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_index_from_form() {
+        let ix = parse_price_index(
+            "  Landschaftsbau ",
+            "# Destatis\n2024Q1 118,4\n\nQ2/2024;119.0\r\nQ3 2024\t120,25\n",
+        )
+        .unwrap();
+        assert_eq!(ix.label, "Landschaftsbau");
+        let q = |j, q| pricing::Quartal::new(j, q).unwrap();
+        assert_eq!(ix.werte.get(&q(2024, 1)), Some(&118.4));
+        assert_eq!(ix.werte.get(&q(2024, 2)), Some(&119.0));
+        assert_eq!(ix.werte.get(&q(2024, 3)), Some(&120.25));
+        assert_eq!(parse_price_index("", "").unwrap().label, "Baupreisindex");
+        for (text, msg) in [
+            ("2024Q5 100", "Zeile 1: Quartal"),
+            ("2024Q1", "Zeile 1: Quartal und Wert fehlen"),
+            ("2024Q1 abc", "keine positive Zahl"),
+            ("2024Q1 -3", "keine positive Zahl"),
+            (
+                "\n2024Q1 100\nQ1/2024 101",
+                "Zeile 3: Q1/2024 steht doppelt",
+            ),
+        ] {
+            let e = parse_price_index("", text).unwrap_err();
+            assert!(e.contains(msg), "{text}: {e}");
+        }
+        assert!(parse_price_index(&"x".repeat(101), "").is_err());
+    }
 
     #[test]
     fn origin_matches_host() {

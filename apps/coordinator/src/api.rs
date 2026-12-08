@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(update_check),
         )
         .merge(crate::lvs::router())
+        .merge(crate::price_engine::router())
         .merge(crate::customers::router())
         .merge(crate::projects::router())
         .merge(crate::reminders::router())

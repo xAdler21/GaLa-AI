@@ -230,6 +230,52 @@ pub struct PriceRef {
     pub date: DateTime<Utc>,
     /// Ähnlichkeit der Kurztexte, 0–1.
     pub similarity: f32,
+    /// Stabiler Schlüssel (für das Abwählen in der Erklärung).
+    #[serde(default)]
+    pub key: String,
+    /// Status, wenn der Preis aus einem eigenen Angebot der App stammt.
+    #[serde(default)]
+    pub own_status: Option<LvStatus>,
+}
+
+impl PriceRef {
+    /// Eingabe für die Preis-Engine (`pricing::propose`); Server und Oberfläche rechnen damit
+    /// dasselbe.
+    pub fn candidate(&self) -> pricing::Candidate {
+        let quelle = match self.own_status {
+            Some(status) => pricing::Quelle::EigenesAngebot {
+                status: match status {
+                    LvStatus::Entwurf => pricing::AngebotStatus::Entwurf,
+                    LvStatus::Abgegeben => pricing::AngebotStatus::Abgegeben,
+                    LvStatus::Beauftragt => pricing::AngebotStatus::Beauftragt,
+                    LvStatus::Verloren => pricing::AngebotStatus::Verloren,
+                    LvStatus::Zurueckgezogen => pricing::AngebotStatus::Zurueckgezogen,
+                },
+            },
+            None => pricing::Quelle::aus_phase(i16::from(self.phase)),
+        };
+        pricing::Candidate {
+            key: self.key.clone(),
+            kurztext: self.kurztext.clone(),
+            einheit: self.einheit.clone(),
+            menge: self.menge,
+            ep: self.ep,
+            datum: self.date.date_naive(),
+            quelle,
+            similarity: self.similarity,
+            label: self.lv_name.clone(),
+        }
+    }
+}
+
+/// `GET /api/v1/prices/engine`: Baupreisindex und Stellschrauben der Preis-Engine, damit die
+/// Oberfläche Vorschläge selbst rechnet (auch nach dem Abwählen von Referenzen).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceEngineInfo {
+    pub index: pricing::PriceIndex,
+    pub params: pricing::Params,
+    /// Bezugstag für Index und Alter (heute auf dem Server).
+    pub stichtag: NaiveDate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

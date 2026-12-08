@@ -53,6 +53,19 @@ input.offer-ep.err { border-color: var(--danger); background: var(--danger-soft)
   padding: .15rem .45rem; font: inherit; font-size: .82rem; cursor: pointer; font-variant-numeric: tabular-nums;
 }
 .offer-hist-btn:hover { border-color: var(--accent); color: var(--accent); }
+/* Konfidenz des Vorschlags als Punkt vor dem Betrag. */
+.conf-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: .35rem; vertical-align: middle; background: var(--text-3); }
+.conf-hoch .conf-dot { background: var(--ok); }
+.conf-mittel .conf-dot { background: var(--info); }
+.conf-niedrig .conf-dot, .conf-keine .conf-dot { background: var(--warn); }
+.offer-hint { color: var(--warn); margin: 0 0 .3rem; }
+.offer-hist-table tr.excluded td { color: var(--text-3); }
+.offer-excl { white-space: normal; display: inline-block; max-width: 14rem; text-align: right; }
+table.data .offer-hist-table td.offer-ref-text { min-width: 16rem; }
+.offer-attrs { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .15rem; }
+.attr { font-size: .72rem; border-radius: 4px; padding: 0 .3rem; }
+.attr.ok { background: var(--ok-soft); color: var(--ok); }
+.attr.bad { background: var(--danger-soft); color: var(--danger); }
 
 .offer-detail td { background: var(--surface-2); }
 .offer-lt-full { white-space: pre-line; font-size: .88rem; color: var(--text-2); margin: .2rem 0 .8rem; max-width: 900px; }

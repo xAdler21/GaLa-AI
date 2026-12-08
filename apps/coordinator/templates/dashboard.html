@@ -78,6 +78,23 @@
     </form>
   </section>
 
+  <section class="card" id="preis-engine">
+    <h2>Preis-Engine</h2>
+    <p class="muted">Frühere Preise werden mit dem Baupreisindex auf heute fortgeschrieben (Quartal des alten Angebots → letztes Quartal mit Wert).
+      {% if price_engine.quarters > 0 %}Hinterlegt: {{ price_engine.quarters }} Quartale{% if let Some(l) = price_engine.latest %}, zuletzt {{ l }}{% endif %}.{% else %}Noch kein Index hinterlegt: Preise werden nicht fortgeschrieben.{% endif %}</p>
+    <form method="post" action="/admin/price-index" class="stack">
+      <label>Bezeichnung
+        <input name="label" value="{{ price_engine.label }}" maxlength="100" placeholder="z. B. Baupreisindex Landschaftsbauarbeiten (Destatis 61261)">
+      </label>
+      <label>Werte, eine Zeile je Quartal (z. B. <code>2024Q1 118,4</code> oder <code>Q1/2024;118,4</code>)
+        <textarea name="values" rows="8" spellcheck="false">{{ price_engine.values_text }}</textarea>
+      </label>
+      <button type="submit">Index speichern</button>
+    </form>
+    <p class="muted">Stellschrauben: {% if let Some(p) = price_engine.params %}{{ p }} (aus <code>coordinator backtest --tune --save</code>){% else %}Standardwerte{% endif %}.
+      Prüfen per SSH: <code>coordinator backtest</code>.</p>
+  </section>
+
   <section class="card" id="update">
     <h2>Server-Update</h2>
     <p>Installiert: <strong>{{ server_version }}</strong></p>

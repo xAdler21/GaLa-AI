@@ -1,18 +1,20 @@
 //! Angebotsbearbeitung: LV als Tabelle, Einheitspreise eingeben (speichert sofort, eine Anfrage
-//! nach der anderen), frühere Preise und Einkaufspreise übernehmen, Angebotsdaten, Summen,
-//! Abgabe exportieren, drucken, duplizieren, löschen.
+//! nach der anderen), Preisvorschläge aus früheren Preisen (Preis-Engine, lokal gerechnet) und
+//! Einkaufspreise übernehmen, Angebotsdaten, Summen, Abgabe exportieren, drucken, duplizieren,
+//! löschen.
 
 use std::collections::HashMap;
 
 use api_types::client::{
-    ExportFormat, LvDetail, LvMetaUpdate, LvStatus, LvSummary, PriceEntry, PriceSuggestion,
-    Project, ReminderInput, offer_totals,
+    ExportFormat, LvDetail, LvMetaUpdate, LvStatus, LvSummary, PriceEngineInfo, PriceEntry,
+    PriceRef, PriceSuggestion, Project, ReminderInput, offer_totals,
 };
 use chrono::NaiveDate;
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use lv_model::{Decimal, Lv, Node, Oz, PositionsArt};
+use pricing::{Confidence, Proposal};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
@@ -53,6 +55,10 @@ struct PosRow {
     gp: RwSignal<Option<Decimal>>,
     state: RwSignal<SaveState>,
     open: RwSignal<bool>,
+    /// Anfrage an die Preis-Engine (Stichtag kommt beim Rechnen dazu); `None` ohne Kurztext.
+    query: Option<pricing::Query>,
+    /// Vom Nutzer abgewählte Referenzen (`PriceRef::key`).
+    abgewaehlt: RwSignal<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -107,6 +113,8 @@ fn rows_of(lv: &Lv) -> Vec<Row> {
                         gp: RwSignal::new(p.gp.value.or_else(|| p.computed_gp())),
                         state: RwSignal::new(SaveState::Idle),
                         open: RwSignal::new(false),
+                        query: pricing::Query::from_position(p, NaiveDate::MIN),
+                        abgewaehlt: RwSignal::new(Vec::new()),
                     }));
                 }
                 Node::Vorbemerkung(_) => {}
@@ -186,17 +194,63 @@ fn with_markup(ek: Decimal, pct: Decimal) -> Decimal {
     fmt::round(ek * (Decimal::ONE_HUNDRED + pct) / Decimal::ONE_HUNDRED, 2)
 }
 
-/// Positionen ohne Preis, für die es einen früheren Preis gibt: (OZ, bester Preis).
-fn best_for_open(rows: &[Row], sugg: &HashMap<Oz, PriceSuggestion>) -> Vec<(PosRow, Decimal)> {
+/// Vorschlag der Preis-Engine aus den Referenzen des Servers, ohne die abgewählten. Gleiche
+/// Rechnung wie auf dem Server (`pricing::propose`), nur mit den angezeigten Referenzen.
+fn propose_for(
+    p: &PosRow,
+    s: &PriceSuggestion,
+    e: &PriceEngineInfo,
+    abgewaehlt: &[String],
+) -> Option<Proposal> {
+    if s.refs.is_empty() {
+        return None;
+    }
+    let mut q = p.query.clone()?;
+    q.stichtag = e.stichtag;
+    let kandidaten: Vec<_> = s.refs.iter().map(PriceRef::candidate).collect();
+    Some(pricing::propose(
+        &q,
+        &kandidaten,
+        &e.index,
+        &e.params,
+        abgewaehlt,
+    ))
+}
+
+fn is_low(c: Confidence) -> bool {
+    matches!(c, Confidence::Niedrig | Confidence::Keine)
+}
+
+/// Positionen ohne Preis mit Vorschlag: (Zeile, EP, niedrige Konfidenz).
+fn proposals_for_open(
+    rows: &[Row],
+    sugg: &HashMap<Oz, PriceSuggestion>,
+    e: &PriceEngineInfo,
+) -> Vec<(PosRow, Decimal, bool)> {
     rows.iter()
         .filter_map(|r| match r {
             Row::Pos(p) if p.saved.get_untracked().is_none() => {
-                let ep = sugg.get(&p.oz)?.refs.first()?.ep;
-                Some((p.clone(), ep))
+                let ab = p.abgewaehlt.get_untracked();
+                let pr = propose_for(p, sugg.get(&p.oz)?, e, &ab)?;
+                Some((p.clone(), pr.ep?, is_low(pr.confidence)))
             }
             _ => None,
         })
         .collect()
+}
+
+fn conf_label(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Hoch => "hoch",
+        Confidence::Mittel => "mittel",
+        Confidence::Niedrig => "niedrig",
+        Confidence::Keine => "keine",
+    }
+}
+
+/// Deutsche Zahl mit `stellen` Nachkommastellen.
+fn de(x: f64, stellen: usize) -> String {
+    format!("{x:.stellen$}").replace('.', ",")
 }
 
 /// Abgabetermin aus dem Datumsfeld: Mittag UTC, damit das Datum in jeder europäischen
@@ -279,6 +333,12 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
     );
     // Frühere Preise je OZ; kommen nach dem LV, die Tabelle wartet nicht darauf.
     let suggestions = RwSignal::new(HashMap::<Oz, PriceSuggestion>::new());
+    // Baupreisindex und Stellschrauben; bis zur Antwort (oder ohne) Standardwerte.
+    let engine = RwSignal::new(PriceEngineInfo {
+        index: Default::default(),
+        params: Default::default(),
+        stichtag: fmt::today(),
+    });
     // Warteschlange: immer nur eine Speicher-Anfrage unterwegs, sonst kollidieren die Revisionen.
     let queue = StoredValue::new(Vec::<PriceEntry>::new());
     let in_flight = RwSignal::new(false);
@@ -325,6 +385,11 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
     spawn_local(async move {
         if let Ok(c) = api::company().await {
             vat.try_set(c.vat_pct);
+        }
+    });
+    spawn_local(async move {
+        if let Ok(e) = api::get::<PriceEngineInfo>("/prices/engine").await {
+            engine.try_set(e);
         }
     });
 
@@ -450,21 +515,33 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
     };
 
     let take_all = move || {
-        let list = rows.with_untracked(|rs| suggestions.with_untracked(|s| best_for_open(rs, s)));
+        let list = rows.with_untracked(|rs| {
+            suggestions.with_untracked(|s| engine.with_untracked(|e| proposals_for_open(rs, s, e)))
+        });
         if list.is_empty() {
-            ctx.info("Für die Positionen ohne Preis gibt es keine früheren Preise.");
+            ctx.info(
+                "Für die Positionen ohne Preis gibt es keinen Vorschlag aus früheren Preisen.",
+            );
             return;
         }
         let n = list.len();
-        ctx.confirm(
-            "Frühere Preise übernehmen",
+        let low = list.iter().filter(|x| x.2).count();
+        let low_text = if low > 0 {
             format!(
-                "Für {n} Positionen ohne Preis wird jeweils der ähnlichste frühere Einheitspreis eingetragen. Bitte die Werte danach prüfen."
+                " Bei {low} davon ist die Konfidenz niedrig (wenige oder unähnliche frühere Preise)."
+            )
+        } else {
+            String::new()
+        };
+        ctx.confirm(
+            "Vorschläge übernehmen",
+            format!(
+                "Für {n} Positionen ohne Preis wird der Vorschlag aus früheren Preisen eingetragen.{low_text} Bitte die Werte danach prüfen."
             ),
             format!("{n} Preise übernehmen"),
             false,
             move || {
-                for (p, ep) in &list {
+                for (p, ep, _) in &list {
                     take_price(p, *ep);
                 }
             },
@@ -538,7 +615,7 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
             </tr>
         }
         .into_any(),
-        Row::Pos(p) => pos_row(p, query, only_open, suggestions, markup, enqueue, take_price).into_any(),
+        Row::Pos(p) => pos_row(p, query, only_open, suggestions, engine, markup, enqueue, take_price).into_any(),
     }
     };
 
@@ -717,10 +794,10 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
                     <span>{move || format!("nur ohne Preis ({})", open_count())}</span>
                 </label>
                 <span class="grow"></span>
-                <button class="btn secondary sm" title="Für alle Positionen ohne Preis den ähnlichsten früheren Preis eintragen"
+                <button class="btn secondary sm" title="Für alle Positionen ohne Preis den Vorschlag aus früheren Preisen eintragen"
                     disabled=move || suggestions.with(HashMap::is_empty) || open_count() == 0
                     on:click=move |_| take_all()>
-                    <Icon icon=Ic::Sparkles size=14/>"Frühere Preise übernehmen"
+                    <Icon icon=Ic::Sparkles size=14/>"Vorschläge übernehmen"
                 </button>
             </div>
             <div class="table-wrap offer-wrap">
@@ -728,7 +805,7 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
                     <thead><tr>
                         <th>"OZ"</th><th>"Leistung"</th><th class="num">"Menge"</th><th>"Einh."</th>
                         <th class="num" title="Einheitspreis. Enter oder ↓ springt zur nächsten Position, ↑ zur vorigen.">"EP €"</th>
-                        <th class="num" title="Ähnlichster früherer Einheitspreis; Klick übernimmt ihn">"Früher"</th>
+                        <th class="num" title="Vorschlag aus früheren Preisen (fortgeschrieben, gewichteter Median); Klick übernimmt ihn, Aufklappen der Position zeigt die Herleitung">"Vorschlag"</th>
                         <th class="num">"GP €"</th>
                     </tr></thead>
                     <tbody>
@@ -817,6 +894,7 @@ fn pos_row(
     query: RwSignal<String>,
     only_open: RwSignal<bool>,
     suggestions: RwSignal<HashMap<Oz, PriceSuggestion>>,
+    engine: RwSignal<PriceEngineInfo>,
     markup: RwSignal<Decimal>,
     enqueue: impl Fn(&PosRow) + Copy + Send + Sync + 'static,
     take_price: impl Fn(&PosRow, Decimal) + Copy + Send + Sync + 'static,
@@ -832,9 +910,15 @@ fn pos_row(
     };
     let oz = p.oz.clone();
     let sugg = move || suggestions.with(|m| m.get(&oz).cloned());
+    let proposal = {
+        let p = p.clone();
+        Memo::new(move |_| {
+            let ab = p.abgewaehlt.get();
+            suggestions.with(|m| engine.with(|e| propose_for(&p, m.get(&p.oz)?, e, &ab)))
+        })
+    };
     let (p_main, p_hist, p_detail) = (p.clone(), p.clone(), p.clone());
     let hidden2 = hidden.clone();
-    let sugg2 = sugg.clone();
     view! {
         <tr class="offer-pos"
             class:priced={ let s = p.saved; move || s.get().is_some() }
@@ -877,16 +961,26 @@ fn pos_row(
             </td>
             <td class="num offer-hist">
                 {move || {
-                    let s = sugg()?;
-                    let best = s.refs.first().cloned()?;
+                    let pr = proposal.get()?;
                     let p = p_hist.clone();
-                    let more = s.refs.len().saturating_sub(1);
-                    Some(view! {
-                        <button class="offer-hist-btn" title=format!("{} ({}) übernehmen", best.kurztext, best.lv_name)
-                            on:click=move |e| { e.stop_propagation(); take_price(&p, best.ep); }>
-                            {format!("{} · {}", fmt::ep(best.ep), best.date.format("%Y"))}
-                        </button>
-                        {(more > 0).then(|| view! { <span class="tiny muted">{format!(" +{more}")}</span> })}
+                    Some(match pr.ep {
+                        Some(ep) => {
+                            let conf = conf_label(pr.confidence);
+                            let range = match (pr.p20, pr.p80) {
+                                (Some(a), Some(b)) if a != b => format!(", Spanne {} – {} €", fmt::ep(a), fmt::ep(b)),
+                                _ => String::new(),
+                            };
+                            view! {
+                                <button class=format!("offer-hist-btn conf-{conf}")
+                                    title=format!("Vorschlag {} €{range}, Konfidenz {conf}. Klick übernimmt ihn.", fmt::ep(ep))
+                                    on:click=move |e| { e.stop_propagation(); take_price(&p, ep); }>
+                                    <span class="conf-dot"></span>{fmt::ep(ep)}
+                                </button>
+                            }.into_any()
+                        }
+                        None => view! {
+                            <span class="faint" title="Alle früheren Preise sind ausgeschlossen (Einheit, Widerspruch oder abgewählt)">"—"</span>
+                        }.into_any(),
                     })
                 }}
             </td>
@@ -904,54 +998,16 @@ fn pos_row(
         </tr>
         {move || (open.get() && !hidden2()).then(|| {
             let p = p_detail.clone();
-            let s = sugg2();
+            let s = sugg();
             let refs = s.as_ref().map(|s| s.refs.clone()).unwrap_or_default();
             let ek = s.map(|s| s.ek).unwrap_or_default();
-            let range = (!refs.is_empty()).then(|| {
-                let min = refs.iter().map(|r| r.ep).min().unwrap_or_default();
-                let max = refs.iter().map(|r| r.ep).max().unwrap_or_default();
-                format!("Spanne {} – {} €", fmt::ep(min), fmt::ep(max))
-            });
             let p_ek = p.clone();
             view! {
                 <tr class="offer-detail">
                     <td></td>
                     <td colspan="6"><div class="offer-detail-box">
                         <div class="offer-lt-full">{if p.langtext.is_empty() { "Kein Langtext.".to_owned() } else { p.langtext.clone() }}</div>
-                        <div class="offer-hist-head">
-                            <strong>"Frühere Preise für ähnliche Positionen"</strong>
-                            {range.map(|r| view! { <span class="muted small">" · "{r}</span> })}
-                        </div>
-                        {if refs.is_empty() {
-                            view! { <p class="muted small">"Keine ähnliche Position in der Preis-Historie."</p> }.into_any()
-                        } else {
-                            view! {
-                                <table class="offer-hist-table">
-                                    <thead><tr>
-                                        <th class="num">"EP €"</th><th class="num">"Menge"</th><th>"Kurztext damals"</th>
-                                        <th>"Projekt / LV"</th><th>"Art"</th><th>"Datum"</th>
-                                        <th class="num" title="Ähnlichkeit der Kurztexte">"Ähnl."</th><th></th>
-                                    </tr></thead>
-                                    <tbody>
-                                        {refs.into_iter().map(|r| {
-                                            let (p, ep) = (p.clone(), r.ep);
-                                            view! {
-                                                <tr>
-                                                    <td class="num"><strong>{fmt::ep(r.ep)}</strong>{format!(" / {}", r.einheit.clone().unwrap_or_default())}</td>
-                                                    <td class="num">{r.menge.map(|m| fmt::num(m, 0)).unwrap_or_default()}</td>
-                                                    <td>{r.kurztext.clone()}</td>
-                                                    <td title=r.path.clone()>{r.lv_name.clone()}<div class="faint tiny ellipsis">{r.path.clone()}</div></td>
-                                                    <td>{phase_label(r.phase)}</td>
-                                                    <td>{r.date.format("%m/%Y").to_string()}</td>
-                                                    <td class="num">{format!("{} %", (r.similarity * 100.0).round())}</td>
-                                                    <td><button class="btn secondary sm" on:click=move |_| take_price(&p, ep)>"Übernehmen"</button></td>
-                                                </tr>
-                                            }
-                                        }).collect_view()}
-                                    </tbody>
-                                </table>
-                            }.into_any()
-                        }}
+                        {move || explanation(&p, &refs, proposal.get(), take_price)}
                         {(!ek.is_empty()).then(|| view! {
                             <div class="offer-hist-head">
                                 <strong>"Einkaufspreise (Lieferanten)"</strong>
@@ -996,6 +1052,144 @@ fn pos_row(
             }
         })}
     }
+}
+
+/// Herleitung des Vorschlags: jede Referenz mit Faktoren, Anteil oder Ausschlussgrund; Haken
+/// nehmen eine Referenz aus der Rechnung oder wieder hinein.
+fn explanation(
+    p: &PosRow,
+    refs: &[PriceRef],
+    pr: Option<Proposal>,
+    take_price: impl Fn(&PosRow, Decimal) + Copy + Send + Sync + 'static,
+) -> AnyView {
+    let Some(pr) = pr else {
+        return view! {
+            <div class="offer-hist-head"><strong>"Preisvorschlag"</strong></div>
+            <p class="muted small">"Keine ähnliche Position in der Preis-Historie."</p>
+        }
+        .into_any();
+    };
+    let by_key: HashMap<&str, &PriceRef> = refs.iter().map(|r| (r.key.as_str(), r)).collect();
+    let head = match pr.ep {
+        Some(ep) => {
+            let p = p.clone();
+            let range = match (pr.p20, pr.p80) {
+                (Some(a), Some(b)) if a != b => {
+                    format!("Spanne {} – {} € · ", fmt::ep(a), fmt::ep(b))
+                }
+                _ => String::new(),
+            };
+            let tone = match pr.confidence {
+                Confidence::Hoch => "ok",
+                Confidence::Mittel => "info",
+                _ => "warn",
+            };
+            view! {
+                <div class="offer-hist-head">
+                    <strong>{format!("Vorschlag {} €", fmt::ep(ep))}</strong>
+                    <span class=format!("badge {tone}")>{format!("Konfidenz {}", conf_label(pr.confidence))}</span>
+                    <span class="muted small" title="Effektive Anzahl Referenzen: wie viele gleich gewichtete Preise der Vorschlag wert ist">
+                        {format!("{range}aus ≈ {} Referenzen", de(pr.n_eff, 1))}
+                    </span>
+                    <button class="btn sm" on:click=move |_| take_price(&p, ep)>"Übernehmen"</button>
+                </div>
+                {(pr.n_eff < 1.5).then(|| view! {
+                    <p class="small offer-hint">"Nur wenige vergleichbare Preise: Vorschlag bitte besonders prüfen."</p>
+                })}
+            }
+            .into_any()
+        }
+        None => view! {
+            <div class="offer-hist-head">
+                <strong>"Kein Vorschlag"</strong>
+                <span class="muted small">"Alle früheren Preise sind ausgeschlossen."</span>
+            </div>
+        }
+        .into_any(),
+    };
+    let rows = pr
+        .refs
+        .iter()
+        .filter_map(|s| Some((s, *by_key.get(s.key.as_str())?)))
+        .map(|(s, r)| {
+            let key = s.key.clone();
+            let user_off = p.abgewaehlt.with_untracked(|a| a.contains(&key));
+            let engine_off = s.excluded.is_some() && !user_off;
+            let ab = p.abgewaehlt;
+            let toggle = move |_| {
+                ab.update(|a| {
+                    if let Some(i) = a.iter().position(|k| *k == key) {
+                        a.remove(i);
+                    } else {
+                        a.push(key.clone());
+                    }
+                });
+            };
+            let factors: Vec<String> = [
+                ("Einheit", s.f_unit),
+                ("Index", s.f_index),
+                ("Menge", s.f_qty),
+            ]
+            .into_iter()
+            .filter(|(_, f)| (f - 1.0).abs() > 0.0005)
+            .map(|(n, f)| format!("{n} ×{}", de(f, 3)))
+            .collect();
+            let quelle = match r.own_status {
+                Some(st) => format!("Eigenes Angebot ({})", st.label()),
+                None => phase_label(r.phase).to_owned(),
+            };
+            let (p, ep_adj) = (p.clone(), s.ep_adj);
+            view! {
+                <tr class:excluded=s.excluded.is_some()>
+                    <td><input type="checkbox" prop:checked=s.excluded.is_none() disabled=engine_off
+                        aria-label="In den Vorschlag einbeziehen"
+                        title=if engine_off { "Von der Engine ausgeschlossen" } else { "In den Vorschlag einbeziehen" }
+                        on:change=toggle/></td>
+                    <td class="num"><strong>{fmt::ep(s.ep_raw)}</strong>{format!(" / {}", r.einheit.clone().unwrap_or_default())}</td>
+                    <td class="num">{r.menge.map(|m| fmt::num(m, 0)).unwrap_or_default()}</td>
+                    <td class="offer-ref-text">
+                        {r.kurztext.clone()}
+                        <div class="offer-attrs">
+                            {s.attr_matches.iter().map(|m| view! { <span class="attr ok">{format!("✓ {m}")}</span> }).collect_view()}
+                            {s.attr_conflicts.iter().map(|m| view! { <span class="attr bad">{m.clone()}</span> }).collect_view()}
+                        </div>
+                    </td>
+                    <td title=r.path.clone()>{r.lv_name.clone()}<div class="faint tiny ellipsis">{r.path.clone()}</div></td>
+                    <td>{quelle}<div class="faint tiny">{r.date.format("%m/%Y").to_string()}</div></td>
+                    <td class="num">{format!("{} %", (r.similarity * 100.0).round())}</td>
+                    <td class="small" title=s.index_text.clone()>{if factors.is_empty() { "—".to_owned() } else { factors.join(" · ") }}</td>
+                    <td class="num"><strong>{fmt::ep(s.ep_adj)}</strong></td>
+                    <td class="num">{match &s.excluded {
+                        Some(grund) => view! { <span class="small offer-excl">{grund.clone()}</span> }.into_any(),
+                        None if s.weight == 0.0 => view! {
+                            <span class="faint" title="Viel schwächer als die besten Referenzen: zählt nicht">"–"</span>
+                        }.into_any(),
+                        None => format!("{} %", (s.weight * 100.0).round().max(1.0)).into_any(),
+                    }}</td>
+                    <td>{(!engine_off).then(|| view! {
+                        <button class="btn secondary sm" title="Diesen fortgeschriebenen Preis übernehmen"
+                            on:click=move |_| take_price(&p, ep_adj)>"Übernehmen"</button>
+                    })}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        {head}
+        <table class="offer-hist-table">
+            <thead><tr>
+                <th></th>
+                <th class="num">"EP damals"</th><th class="num">"Menge"</th><th>"Kurztext damals"</th>
+                <th>"Projekt / LV"</th><th>"Quelle"</th>
+                <th class="num" title="Ähnlichkeit der Kurztexte">"Ähnl."</th>
+                <th title="Umrechnung der Einheit, Baupreisindex bis heute, Mengeneffekt">"Faktoren"</th>
+                <th class="num" title="EP damals × Faktoren">"EP heute"</th>
+                <th class="num" title="Anteil am Vorschlag">"Anteil"</th><th></th>
+            </tr></thead>
+            <tbody>{rows}</tbody>
+        </table>
+    }
+    .into_any()
 }
 
 // --- Angebotsdaten ---------------------------------------------------------------------------

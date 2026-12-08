@@ -18,6 +18,7 @@ mod index_status;
 mod internal;
 mod lvs;
 mod maintenance;
+mod price_engine;
 mod projects;
 mod public;
 mod reminders;
@@ -64,6 +65,20 @@ enum Command {
         questions: Vec<String>,
         #[arg(long)]
         file: Option<std::path::PathBuf>,
+    },
+    /// Backtest der Preis-Engine über die ganze Preis-Historie: jede Position wird nur aus
+    /// älteren Preisen anderer Dokumente vorhergesagt. Endet mit Fehler, wenn die Trefferquote
+    /// unter `--min-hit-rate` liegt.
+    Backtest {
+        /// Mindest-Trefferquote (Anteil der Vorschläge innerhalb ±15 %, 0–1).
+        #[arg(long)]
+        min_hit_rate: Option<f64>,
+        /// Stellschrauben über ein Raster suchen und die besten zeigen.
+        #[arg(long)]
+        tune: bool,
+        /// Mit `--tune`: die besten Stellschrauben als Einstellung `price_params` speichern.
+        #[arg(long, requires = "tune")]
+        save: bool,
     },
 }
 
@@ -144,7 +159,85 @@ async fn main() -> anyhow::Result<()> {
         Command::Admin(cmd) => admin_command(&database_url, cmd).await,
         Command::Release(cmd) => release_command(&database_url, cmd).await,
         Command::Ask { questions, file } => ask(&database_url, questions, file).await,
+        Command::Backtest {
+            min_hit_rate,
+            tune,
+            save,
+        } => backtest(&database_url, min_hit_rate, tune, save).await,
     }
+}
+
+async fn backtest(
+    database_url: &str,
+    min_hit_rate: Option<f64>,
+    tune: bool,
+    save: bool,
+) -> anyhow::Result<()> {
+    if let Some(m) = min_hit_rate
+        && !(0.0..=1.0).contains(&m)
+    {
+        bail!("--min-hit-rate muss zwischen 0 und 1 liegen");
+    }
+    let pool = db::connect(database_url).await?;
+    db::migrate(&pool).await?;
+    let (index, params) = price_engine::load(&pool).await?;
+    let history = price_engine::history(&pool).await?;
+    let index_text = if index.werte.is_empty() {
+        "kein Baupreisindex (Preise werden nicht fortgeschrieben)".to_string()
+    } else {
+        format!(
+            "Index „{}“ mit {} Quartalen",
+            index.label,
+            index.werte.len()
+        )
+    };
+    println!("Preis-Historie: {} Positionen, {index_text}", history.len());
+    let started = std::time::Instant::now();
+    let report = pricing::backtest(&history, &index, &params);
+    println!(
+        "\nAktuelle Stellschrauben ({:.1} s):\n{}",
+        started.elapsed().as_secs_f32(),
+        price_engine::report_text(&report)
+    );
+    let mut gate = report.gesamt.trefferquote;
+    if tune {
+        let grid: Vec<pricing::Params> = pricing::standard_grid()
+            .into_iter()
+            .map(|p| pricing::Params {
+                max_kandidaten: params.max_kandidaten,
+                ..p
+            })
+            .collect();
+        let best = pricing::tune(&history, &index, &grid).context("Raster ist leer")?;
+        println!(
+            "Beste Stellschrauben aus {} Kombinationen:\n{}",
+            grid.len(),
+            price_engine::report_text(&best)
+        );
+        if save {
+            let value = serde_json::to_value(best.params)?;
+            db::settings::set_raw(&pool, price_engine::KEY_PARAMS, &value, Some("cli")).await?;
+            db::audit::record(
+                &pool,
+                None,
+                "setting.set",
+                serde_json::json!({ "key": price_engine::KEY_PARAMS, "value": value, "source": "cli" }),
+            )
+            .await;
+            println!("Gespeichert als Einstellung {}.", price_engine::KEY_PARAMS);
+            gate = best.gesamt.trefferquote;
+        }
+    }
+    if let Some(min) = min_hit_rate
+        && gate < min
+    {
+        bail!(
+            "Trefferquote {:.1} % liegt unter der Mindestquote {:.1} %",
+            gate * 100.0,
+            min * 100.0
+        );
+    }
+    Ok(())
 }
 
 async fn ask(
@@ -430,6 +523,9 @@ async fn serve(database_url: &str) -> anyhow::Result<()> {
         );
     }
 
+    if let Err(e) = price_engine::backfill(&pool).await {
+        tracing::warn!(error = %e, "Eigene Angebote nicht in die Preis-Historie übernommen");
+    }
     let chat = build_chatbot(&cfg, &pool).await;
     let state = AppState::with_chat(pool, cfg.clone(), chat);
     let stop = CancellationToken::new();

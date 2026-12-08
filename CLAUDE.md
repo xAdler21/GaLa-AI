@@ -52,6 +52,7 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
   - `GET /lvs/{id}/suggestions` (frühere EPs zu ähnlichen Kurztexten aus der Preis-Historie)
   - `PUT /lvs/{id}/meta` (`LvMetaUpdate`: Name, Projekt, Status, Fälligkeit, Nachlass, Notizen, Angebotsnummer), `POST /lvs/{id}/duplicate` (`LvDuplicateRequest`, optional ohne Preise)
   - `GET /prices/search?q=` (Preis-Historie durchsuchen, ab 3 Zeichen)
+  - `GET /prices/engine` (`PriceEngineInfo`: Baupreisindex, Stellschrauben, Stichtag; die App rechnet Vorschläge damit selbst)
   - `GET /customers`, `POST /customers`, `GET|PUT|DELETE /customers/{id}`; ebenso `/projects` und `/projects/{id}`. Löschen eines noch verwendeten Datensatzes → 409 `in_use`
   - `GET /reminders`, `POST /reminders`, `PUT|DELETE /reminders/{id}` (Wiedervorlagen)
   - `GET /dashboard` (Kennzahlen, fällige Angebote und Wiedervorlagen), `GET /users`
@@ -79,6 +80,8 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
 - `bidder_name` = string: Bieter in Satz 04 der D84. Fehlt er, bleibt der Satz 04 der D83 stehen.
 - `min_client_version` = string (Versionsnummer, leer = keine Grenze): im Admin-Panel setzbar, steht in `GET /health`. Ältere Desktop-Apps erzwingen das Update.
 - `company` = jsonb mit den Feldern von `Company` (Firmendaten), gesetzt über `PUT /api/v1/company`. Unabhängig von `bidder_name`.
+- `price_index` = `pricing::PriceIndex` (`{"label", "werte": {"Q1/2024": 118.4, …}}`): Baupreisindex für die Preis-Engine, im Admin-Panel gepflegt. Fehlt er, werden Preise nicht fortgeschrieben.
+- `price_params` = `pricing::Params` (Stellschrauben der Preis-Engine), geschrieben von `coordinator backtest --tune --save`. Fehlt es, gelten die Standardwerte.
 
 Jede Änderung landet in `audit_log`.
 
@@ -155,7 +158,9 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 ### Preis-Historie (Tabelle `price_ref`)
 - Der Worker (Rolle `cpu`) schreibt beim Extrahieren einer GAEB-Datei der Phase 84–86 deren Einheitspreise (Positionen mit Kurztext und EP > 0). Fehlen einer D84 die Texte, kommen sie aus einer Ausschreibung (D8x/X8x) im selben Ordner oder eine Ebene darüber, Zuordnung über die OZ.
 - PDF-Angebote (Dateiname mit „Angebot“, ohne Lieferantenordner): sobald das Dokument fertig indiziert ist (auch OCR-Seiten), liest `ingest::pdf_prices` den AVA-Druck aus den Chunks (OZ + Kurztext, Mengenzeile `Menge Einheit EP [GP]`, GP muss zu Menge × EP passen). Nachholen für schon indizierte PDFs: `worker --backfill-pdf-prices`.
-- Vorschläge: Trigramm-Ähnlichkeit (`pg_trgm`, ab 0,3) des Kurztexts, gleiche Einheit, je Position höchstens 5; gleicher Kurztext zum gleichen Preis zählt einmal.
+- Eigene Angebote: Mit Status abgegeben, beauftragt oder verloren stehen ihre EPs in `price_ref` (`lv_id` statt `document_id`, Phase 86 bei beauftragt, sonst 84, `offer_date` = Abgabedatum). Bei jedem Speichern von Preisen oder Status wird abgeglichen, fehlende holt der Coordinator beim Start nach. Ein Angebot schlägt sich nie selbst vor.
+- Vorschläge (`GET /lvs/{id}/suggestions`): Trigramm-Ähnlichkeit (`pg_trgm`, ab 0,3) des Kurztexts, je Position 30 Kandidaten; gleicher Kurztext zum gleichen Preis zählt einmal. Die Preis-Engine (`crates/pricing`) wählt daraus die besten 6 und bis zu 3 ausgeschlossene (`PriceRef.key`, `own_status`). Die App rechnet daraus mit `pricing::propose` den Vorschlag (gewichteter Median, Spanne P20–P80, Konfidenz) und rechnet nach dem Abwählen einer Referenz sofort neu.
+- Backtest: `coordinator backtest [--min-hit-rate X] [--tune [--save]]` (Median-APE, Trefferquote ±15 %, Abdeckung; ohne Datenleck).
 
 ### Einkaufspreise (Tabellen `ek_price`, `ek_scan`)
 - Quelle: PDFs im Lieferantenordner (Angebot, Auftragsbestätigung, Preisliste; keine Lieferscheine).

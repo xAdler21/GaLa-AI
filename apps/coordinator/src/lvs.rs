@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::api::AuthUser;
 use crate::error::ApiErr;
 use crate::extract::{self, ApiJson, ApiPath, ApiQuery};
+use crate::price_engine;
 use crate::state::AppState;
 
 /// Größte LV-Datei; GAEB-Dateien sind selten größer als ein paar MB.
@@ -285,6 +286,9 @@ async fn set_prices(
     let revision = db::lvs::update(&state.db, id, req.revision, lv_json, stats(&lv))
         .await?
         .ok_or_else(conflict)?;
+    if db::prices::LEARN_STATUS.contains(&full.row.status.as_str()) {
+        price_engine::sync_offer(&state.db, id).await;
+    }
     // Revision und Inhalt müssen zusammenpassen: speichert jemand anderes zwischen Update und
     // Neuladen, gilt dessen Stand samt seiner Revision.
     let full = load(&state, id).await?;
@@ -349,6 +353,11 @@ async fn set_meta(
     }
     if req.assign_offer_nr || needs_offer_nr(req.status) {
         db::lvs::assign_offer_nr(&state.db, id).await?;
+    }
+    // Status, Name und Nummer stehen auch in der Preis-Historie.
+    let learns = |s: &str| db::prices::LEARN_STATUS.contains(&s);
+    if learns(&before.status) || learns(&meta.status) {
+        price_engine::sync_offer(&state.db, id).await;
     }
     let status_changed = before.status != meta.status;
     if status_changed
@@ -463,9 +472,11 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Treffer je Position aus der Datenbank, bevor nach Einheit gefiltert wird.
-const HITS_PER_POSITION: i64 = 12;
-/// Vorschläge je Position in der Antwort.
+/// Kandidaten je Position aus der Datenbank; die Preis-Engine filtert und gewichtet sie.
+const HITS_PER_POSITION: i64 = 30;
+/// Einkaufspreise aus Lieferantenbelegen je Position.
+const EK_PER_POSITION: i64 = 12;
+/// Einkaufspreise je Position in der Antwort.
 const REFS_PER_POSITION: usize = 5;
 
 /// Passt die Einheit des früheren Preises? Unbekannte Einheiten zählen nur bei gleichem Text.
@@ -499,47 +510,45 @@ fn to_ref(h: db::prices::PriceHit) -> Option<PriceRef> {
         path: h.rel_path,
         date: h.mtime,
         similarity: h.similarity,
+        key: format!("p{}", h.id),
+        own_status: h.own_status.as_deref().and_then(LvStatus::parse),
     })
 }
 
-/// Ordnet die Treffer den Positionen zu: Einheit muss passen, gleiche Preise aus Kopien
-/// derselben Abgabe zählen einmal.
-fn group_hits(positions: &[&Position], hits: Vec<db::prices::PriceHit>) -> Vec<PriceSuggestion> {
-    let mut out: Vec<PriceSuggestion> = Vec::new();
+/// Ordnet die Treffer den Positionen zu und lässt die Preis-Engine die Referenzen auswählen
+/// (Einheit, Attribute, Ausreißer, Gewicht).
+fn group_hits(
+    positions: &[&Position],
+    hits: Vec<db::prices::PriceHit>,
+    stichtag: chrono::NaiveDate,
+    index: &pricing::PriceIndex,
+    params: &pricing::Params,
+) -> Vec<PriceSuggestion> {
+    let mut je: Vec<Vec<PriceRef>> = vec![Vec::new(); positions.len()];
     for h in hits {
-        let Some(pos) = usize::try_from(h.query_idx - 1)
+        let Some(list) = usize::try_from(h.query_idx - 1)
             .ok()
-            .and_then(|i| positions.get(i))
+            .and_then(|i| je.get_mut(i))
         else {
             continue;
         };
-        let Some(oz) = pos.oz.value.clone() else {
-            continue;
-        };
-        if !same_unit(pos, h.einheit.as_deref()) {
-            continue;
-        }
-        let Some(r) = to_ref(h) else { continue };
-        let entry = match out.iter_mut().position(|s| s.oz == oz) {
-            Some(i) => &mut out[i],
-            None => {
-                out.push(PriceSuggestion {
-                    oz,
-                    refs: Vec::new(),
-                    ek: Vec::new(),
-                });
-                out.last_mut().expect("eben angelegt")
-            }
-        };
-        let dup = entry
-            .refs
-            .iter()
-            .any(|e| e.ep == r.ep && e.kurztext == r.kurztext && e.lv_name == r.lv_name);
-        if !dup && entry.refs.len() < REFS_PER_POSITION {
-            entry.refs.push(r);
+        if let Some(r) = to_ref(h) {
+            list.push(r);
         }
     }
-    out
+    positions
+        .iter()
+        .zip(je)
+        .filter(|(_, refs)| !refs.is_empty())
+        .filter_map(|(pos, refs)| {
+            let query = pricing::Query::from_position(pos, stichtag)?;
+            Some(PriceSuggestion {
+                oz: pos.oz.value.clone()?,
+                refs: price_engine::select_refs(&query, refs, index, params),
+                ek: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn to_ek(h: db::ek::EkHit) -> Option<EkRef> {
@@ -622,9 +631,11 @@ async fn suggestions(
     if texts.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let hits = db::prices::similar(&state.db, &texts, HITS_PER_POSITION).await?;
-    let mut out = group_hits(&positions, hits);
-    let ek = db::ek::similar(&state.db, &texts, HITS_PER_POSITION).await?;
+    let hits = db::prices::similar(&state.db, &texts, HITS_PER_POSITION, Some(id)).await?;
+    let (index, params) = price_engine::load(&state.db).await?;
+    let stichtag = chrono::Utc::now().date_naive();
+    let mut out = group_hits(&positions, hits, stichtag, &index, &params);
+    let ek = db::ek::similar(&state.db, &texts, EK_PER_POSITION).await?;
     add_ek(&positions, ek, &mut out);
     Ok(Json(out))
 }
@@ -881,8 +892,11 @@ mod tests {
     }
 
     fn hit(idx: i32, ep: &str, einheit: Option<&str>, lv: &str) -> db::prices::PriceHit {
+        static ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
         db::prices::PriceHit {
             query_idx: idx,
+            id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            own_status: None,
             ep: ep.into(),
             menge: None,
             einheit: einheit.map(Into::into),
@@ -896,22 +910,30 @@ mod tests {
     }
 
     #[test]
-    fn hits_grouped_by_position_unit_checked_and_deduplicated() {
+    fn hits_grouped_by_position_and_weighed_by_engine() {
         let mut rasen = Position::new(Oz::parse("01.0010").unwrap(), "Rasen");
         rasen.einheit = Field::parsed(Unit::parse("qm"), "qm");
         let ohne = Position::new(Oz::parse("01.0020").unwrap(), "Baustelle");
         let hits = vec![
             hit(1, "3.50", Some("m2"), "Kita"),
-            hit(1, "3.50", Some("m²"), "Kita"),
             hit(1, "9.00", Some("St"), "Schule"),
-            hit(1, "4.10", Some("m2"), "Schule"),
+            hit(1, "4.10", Some("m²"), "Schule"),
             hit(2, "500", None, "Kita"),
             hit(7, "1", None, "unbekannt"),
         ];
-        let out = group_hits(&[&rasen, &ohne], hits);
+        let out = group_hits(
+            &[&rasen, &ohne],
+            hits,
+            chrono::Utc::now().date_naive(),
+            &pricing::PriceIndex::default(),
+            &pricing::Params::default(),
+        );
         assert_eq!(out.len(), 2);
+        // Passende Einheit zuerst, Stück (falsche Einheit) als ausgeschlossene am Ende.
         let eps: Vec<String> = out[0].refs.iter().map(|r| r.ep.to_string()).collect();
-        assert_eq!(eps, ["3.50", "4.10"]);
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[2], "9.00");
+        assert!(out[0].refs.iter().all(|r| r.key.starts_with('p')));
         assert_eq!(out[1].refs.len(), 1);
     }
 

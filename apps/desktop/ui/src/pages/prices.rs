@@ -708,6 +708,8 @@ mod tests {
             path: "a/b.d84".into(),
             date: Utc.with_ymd_and_hms(2025, 3, day, 12, 0, 0).unwrap(),
             similarity: sim,
+            key: format!("p{ep}"),
+            own_status: None,
         }
     }
 
