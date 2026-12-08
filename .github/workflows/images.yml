@@ -75,6 +75,15 @@ jobs:
       - name: "Test: Binary startet"
         run: docker run --rm "$IMAGE:$GITHUB_SHA" --help
 
+      - name: "Test: PDFium im Coordinator (PDF-Antworten der Lieferanten)"
+        if: matrix.name == 'coordinator'
+        run: |
+          docker run --rm --entrypoint sh "$IMAGE:$GITHUB_SHA" -c 'ldd /usr/local/lib/gala/libpdfium.so' | tee ldd.txt
+          if grep 'not found' ldd.txt; then
+            echo "PDFium fehlen Bibliotheken im Coordinator-Image." >&2
+            exit 1
+          fi
+
       # --- nur worker-vision: Bibliotheken, Bench-Image, echte OCR ---
 
       - name: "Test: keine fehlenden Bibliotheken"

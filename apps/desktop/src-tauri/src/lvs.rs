@@ -1,10 +1,11 @@
-//! Angebote: Commands für LV-Liste, Import, Preise und Export. Exporte landen im
-//! Download-Ordner des Nutzers.
+//! Angebote: Commands für LV-Liste, Import, Preise und Export. Exporte und andere Dateien vom
+//! Server (z. B. Preisanfragen als Excel) landen im Download-Ordner des Nutzers.
 
 use std::path::{Path, PathBuf};
 
 use api_types::client::{
-    LvDetail, LvExport, LvImportRequest, PriceEntry, PriceSuggestion, PriceUpdateRequest,
+    FileDownload, LvDetail, LvExport, LvImportRequest, PriceEntry, PriceSuggestion,
+    PriceUpdateRequest,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -131,6 +132,21 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         .expect("unendliche Folge")
 }
 
+/// Speichert Base64-Daten vom Server unter freiem Namen im Download-Ordner.
+fn save_download(app: &AppHandle, file_name: &str, data_base64: &str) -> CmdResult<PathBuf> {
+    let data = B64
+        .decode(data_base64)
+        .map_err(|_| err("bad_response", "Datei vom Server ist beschädigt."))?;
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| err("io", format!("Download-Ordner nicht gefunden: {e}")))?;
+    let target = free_path(&dir, &safe_name(file_name));
+    std::fs::write(&target, data)
+        .map_err(|e| err("io", format!("{} nicht schreibbar: {e}", target.display())))?;
+    Ok(target)
+}
+
 #[tauri::command]
 pub async fn lv_export(
     app: AppHandle,
@@ -143,20 +159,25 @@ pub async fn lv_export(
     }
     let path = format!("/lvs/{}/export/{format}", check_id(&id)?);
     let out: LvExport = net::authed(&app, &state.http, Method::GET, &path, None::<&()>).await?;
-    let data = B64
-        .decode(out.data_base64)
-        .map_err(|_| err("bad_response", "Exportdatei vom Server ist beschädigt."))?;
-    let dir = app
-        .path()
-        .download_dir()
-        .map_err(|e| err("io", format!("Download-Ordner nicht gefunden: {e}")))?;
-    let target = free_path(&dir, &safe_name(&out.file_name));
-    std::fs::write(&target, data)
-        .map_err(|e| err("io", format!("{} nicht schreibbar: {e}", target.display())))?;
+    let target = save_download(&app, &out.file_name, &out.data_base64)?;
     Ok(SavedExport {
         path: target.display().to_string(),
         missing_prices: out.missing_prices,
     })
+}
+
+/// Lädt eine Datei-Antwort der Desktop-API (`FileDownload`, z. B. Excel einer Preisanfrage,
+/// Anhang einer Antwort) in den Download-Ordner und liefert den Pfad.
+#[tauri::command]
+pub async fn download_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<String> {
+    let path = crate::check_api_path(&path)?;
+    let out: FileDownload = net::authed(&app, &state.http, Method::GET, path, None::<&()>).await?;
+    let target = save_download(&app, &out.file_name, &out.data_base64)?;
+    Ok(target.display().to_string())
 }
 
 /// Öffnet den Explorer mit markierter Datei.

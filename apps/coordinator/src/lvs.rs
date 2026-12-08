@@ -104,7 +104,7 @@ fn exports(format: &str) -> Vec<ExportFormat> {
     out
 }
 
-fn parse_lv(full: &LvFull) -> Result<Lv, ApiErr> {
+pub(crate) fn parse_lv(full: &LvFull) -> Result<Lv, ApiErr> {
     serde_json::from_value(full.lv.clone()).map_err(|e| {
         tracing::error!(id = %full.row.id, error = %e, "LV in der Datenbank nicht lesbar");
         ApiErr::internal()
@@ -122,7 +122,7 @@ fn detail_of(full: LvFull, lv: Lv) -> LvDetail {
     }
 }
 
-async fn load(state: &AppState, id: Uuid) -> Result<LvFull, ApiErr> {
+pub(crate) async fn load(state: &AppState, id: Uuid) -> Result<LvFull, ApiErr> {
     db::lvs::get(&state.db, id)
         .await?
         .ok_or_else(|| ApiErr::not_found("LV nicht gefunden"))

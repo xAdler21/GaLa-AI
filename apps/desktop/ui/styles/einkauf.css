@@ -1,0 +1,60 @@
+/* Einkauf (Lieferanten, Preisanfragen, Materialbedarf): nur Ergänzungen zu styles.css. */
+
+.buy-toolbar .search { flex: 0 1 380px; }
+.buy-toolbar .check { margin-bottom: 0; }
+.buy-chips { margin-bottom: .9rem; }
+.buy-cats { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+.buy-cats .check { margin-bottom: 0; }
+
+/* --- Anfrage ------------------------------------------------------------------------------ */
+
+.buy-detail { display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.buy-detail > .span-2 { grid-column: span 2; }
+@media (max-width: 1100px) {
+  .buy-detail { grid-template-columns: minmax(0, 1fr); }
+  .buy-detail > .span-2 { grid-column: auto; }
+}
+.buy-detail .card-body > table { margin-top: .75rem; }
+
+.buy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .75rem; }
+
+.buy-mail { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.buy-mail-row { display: flex; align-items: center; gap: .6rem; padding: .4rem .7rem; border-bottom: 1px solid var(--border); }
+.buy-mail-row > .faint { width: 4.5rem; flex: none; }
+.buy-mail-row > span:nth-child(2) { flex: 1; overflow-wrap: anywhere; }
+.buy-mail-body, .buy-reply-body {
+  margin: 0; padding: .6rem .7rem; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: inherit; font-size: .9rem; max-height: 22rem; overflow: auto;
+}
+
+.buy-reply { border: 1px solid var(--border); border-radius: var(--radius); padding: .6rem .8rem; margin-bottom: .75rem; }
+.buy-reply-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.buy-reply-body { padding: .5rem 0 0; max-height: none; }
+.buy-files { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }
+.buy-reply-form { border-top: 1px solid var(--border); padding-top: .9rem; margin-top: .25rem; }
+.buy-reply-form h3 { margin: 0 0 .6rem; font-size: 1rem; }
+.buy-reply-form .field { margin-top: .75rem; }
+
+/* Eingaben direkt in Tabellenzellen (Preise, Material). */
+.cell-input { width: 100%; min-width: 0; padding: .25rem .45rem; min-height: 30px; }
+.cell-input.num { width: 6.5rem; text-align: right; }
+.cell-input.short { width: 4.5rem; }
+.cell-input.wide { min-width: 12rem; }
+
+/* --- Angebot: Material und Einkauf -------------------------------------------------------- */
+
+.buy-tab > .card { margin-bottom: 1rem; }
+.buy-tab .callout { margin-bottom: .9rem; }
+.buy-meter { margin-top: .5rem; }
+.buy-pick { align-items: flex-end; margin: .9rem 0 0; }
+.buy-pick .field { flex: 0 1 460px; margin-bottom: 0; }
+.buy-materials tr.buy-pos td { background: var(--surface-2); }
+.buy-materials tr.buy-mat td:nth-child(2) { padding-left: 1.4rem; }
+.buy-subhead { margin: 1.1rem 0 .5rem; font-size: 1rem; }
+.buy-checklist { display: grid; gap: .35rem; margin-bottom: .9rem; }
+.buy-checklist .check { margin-bottom: 0; gap: .5rem; }
+.buy-checklist .check.muted { opacity: .6; }
+.buy-bd-mats { margin: 1rem 0; }
+.buy-bd-price select { width: 100%; }
+.buy-bd-price .field { margin: .4rem 0 0; }
+.buy-bd-sum { margin-top: .5rem; }

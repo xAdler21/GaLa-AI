@@ -12,32 +12,42 @@ anyhow.workspace = true
 api-types.workspace = true
 chat.workspace = true
 chrono.workspace = true
+calamine.workspace = true
 clap.workspace = true
+doc-ir.workspace = true
 futures-util = { version = "0.3.34", default-features = false }
 db.workspace = true
 export.workspace = true
 gaeb.workspace = true
 llm.workspace = true
 lv-model.workspace = true
+pdf.workspace = true
 pricing.workspace = true
 retrieval.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-uuid.workspace = true
+# v4: Ordner für Anhänge von Lieferantenantworten
+uuid = { workspace = true, features = ["v4"] }
 argon2 = "0.6.0"
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
 askama = "0.16.1"
 axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22.1"
 hex = "0.4.3"
+lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs"] }
+mail-parser = "1.0.4"
 rand = "0.10.3"
 rpassword = "7.5.4"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8.5"
 semver = "1.0.28"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 
@@ -54,4 +64,3 @@ workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 # Router-Tests mit Datenbank: eigenes Schema je Test anlegen (Rohes SQL)
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
-uuid = { workspace = true, features = ["v4"] }

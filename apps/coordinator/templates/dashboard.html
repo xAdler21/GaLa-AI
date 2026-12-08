@@ -78,6 +78,25 @@
     </form>
   </section>
 
+  <section class="card" id="anfragen">
+    <h2>Preisanfragen</h2>
+    <form method="post" action="/admin/inquiry-mode" class="stack">
+      <label class="check"><input type="radio" name="mode" value="documents_only"{% if mail.mode == "documents_only" %} checked{% endif %}>
+        Nur Dokumente: Die App erstellt Excel und Mailtext, verschickt wird von Hand.</label>
+      <label class="check"><input type="radio" name="mode" value="approve_then_send"{% if mail.mode == "approve_then_send" %} checked{% endif %}>
+        Versand nach Freigabe: Die App verschickt die Anfrage per Klick über SMTP.</label>
+      <button type="submit">Modus speichern</button>
+    </form>
+    <p>Versand (SMTP): {% if let Some(f) = mail.smtp_from %}eingerichtet, Absender <strong>{{ f }}</strong>{% else %}<span class="muted">nicht eingerichtet (<code>GALA_SMTP_URL</code>, <code>GALA_MAIL_FROM</code>)</span>{% endif %}</p>
+    <p>Antworten abrufen (IMAP): {% if let Some(i) = mail.imap %}{{ i }}{% if let Some(t) = mail.last_poll %}, zuletzt {{ t }}{% endif %}{% if let Some(e) = mail.last_error %} – <strong class="error">Fehler: {{ e }}</strong>{% endif %}{% else %}{% if let Some(e) = mail.imap_invalid %}<strong class="error">{{ e }}</strong>{% else %}<span class="muted">nicht eingerichtet (<code>GALA_IMAP_URL</code>), Antworten nur per Upload in der App</span>{% endif %}{% endif %}</p>
+    {% if mail.smtp_from.is_some() %}
+    <form method="post" action="/admin/mail-test" class="inline">
+      <input type="email" name="to" required maxlength="200" placeholder="Empfänger der Testmail">
+      <button type="submit">Testmail senden</button>
+    </form>
+    {% endif %}
+  </section>
+
   <section class="card" id="preis-engine">
     <h2>Preis-Engine</h2>
     <p class="muted">Frühere Preise werden mit dem Baupreisindex auf heute fortgeschrieben (Quartal des alten Angebots → letztes Quartal mit Wert).

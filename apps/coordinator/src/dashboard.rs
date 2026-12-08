@@ -125,6 +125,16 @@ fn checked(c: &Company) -> Result<Company, ApiErr> {
             "Bindefrist muss zwischen 1 und 365 Tagen liegen",
         ));
     }
+    if c.mittellohn < Decimal::ZERO || c.mittellohn > Decimal::from(1000) {
+        return Err(ApiErr::bad_request(
+            "Mittellohn muss zwischen 0 und 1000 € je Stunde liegen",
+        ));
+    }
+    if c.zuschlag_pct < Decimal::ZERO || c.zuschlag_pct > Decimal::from(500) {
+        return Err(ApiErr::bad_request(
+            "Zuschlag muss zwischen 0 und 500 % liegen",
+        ));
+    }
     let iban: String = c.iban.chars().filter(|ch| !ch.is_whitespace()).collect();
     if !iban.is_empty() && !iban_ok(&iban) {
         return Err(ApiErr::bad_request("Die IBAN ist ungültig (Prüfziffer)"));
@@ -147,6 +157,8 @@ fn checked(c: &Company) -> Result<Company, ApiErr> {
         payment_terms: extract::multiline("Zahlungsbedingungen", &c.payment_terms, 2000)?,
         offer_intro: extract::multiline("Einleitung", &c.offer_intro, 4000)?,
         offer_closing: extract::multiline("Schlusstext", &c.offer_closing, 4000)?,
+        mittellohn: c.mittellohn.round_dp(2).normalize(),
+        zuschlag_pct: c.zuschlag_pct.round_dp(2).normalize(),
     })
 }
 

@@ -17,6 +17,8 @@ WORKDIR /src
 # (BGE-M3 über fastembed/ONNX Runtime für die Frage-Embeddings); ohne das
 # Feature antwortet POST /api/v1/chat mit 501.
 ARG FEATURES="embed"
+# PDFium (Apache-2.0/BSD, nicht im Repo): Text aus PDF-Antworten der Lieferanten.
+ARG PDFIUM_URL=https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz
 COPY . .
 # Cache-Mounts: Registry und Build-Verzeichnis überleben zwischen Builds.
 # Das Binary wird innerhalb desselben RUN aus dem Cache-Mount herauskopiert.
@@ -27,6 +29,7 @@ RUN --mount=type=cache,id=gala-cargo-registry,target=/usr/local/cargo/registry,s
     cargo build --release --locked -p coordinator --features "$FEATURES" \
     && mkdir -p /out \
     && cp target/release/coordinator /out/coordinator
+RUN curl -fsSL "$PDFIUM_URL" | tar -xz -C /out lib/libpdfium.so
 
 FROM debian:trixie-slim
 # curl: Healthcheck im compose-File
@@ -39,13 +42,15 @@ RUN apt-get update \
     && mkdir -p /srv/gala/data /var/lib/gala/state \
     && chown gala:gala /srv/gala/data /var/lib/gala/state
 COPY --from=build /out/coordinator /usr/local/bin/coordinator
+COPY --from=build /out/lib/libpdfium.so /usr/local/lib/gala/libpdfium.so
 USER gala:gala
 WORKDIR /home
 ENV GALA_BIND=0.0.0.0:8080 \
     GALA_INTERNAL_BIND=0.0.0.0:8081 \
     GALA_DATA_DIR=/srv/gala/data \
     GALA_STATE_DIR=/var/lib/gala/state \
-    GALA_EMBED_CACHE_DIR=/srv/gala/data/models/fastembed
+    GALA_EMBED_CACHE_DIR=/srv/gala/data/models/fastembed \
+    PDFIUM_DIR=/usr/local/lib/gala
 EXPOSE 8080 8081
 # Versionsnummer des Builds (setzt die CI, z. B. 0.1.12), erscheint im Admin-Panel.
 ARG GALA_VERSION=""

@@ -271,6 +271,11 @@ pub async fn lv_export(id: &str, format: &str) -> Res<SavedExport> {
     call("lv_export", &ExportArgs { id, format }).await
 }
 
+/// Lädt eine Datei-Antwort (`FileDownload`) der API in den Download-Ordner; liefert den Pfad.
+pub async fn download_file(path: &str) -> Res<String> {
+    call("download_file", &PathArg { path }).await
+}
+
 pub async fn open_web_panel() -> Res<()> {
     call("open_web_panel", &NoArgs {}).await
 }

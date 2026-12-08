@@ -2,10 +2,13 @@
 //! Wiedervorlagen, Startseite, Firmendaten). Laufen nur mit `GALA_TEST_DATABASE_URL`.
 
 use api_types::client::{
-    ApiError, Company, Customer, CustomerDetail, CustomerInput, CustomerKind, Dashboard, LvDetail,
-    LvDuplicateRequest, LvExport, LvImportRequest, LvMetaUpdate, LvStatus, LvSummary, PriceEntry,
-    PriceSearch, PriceUpdateRequest, Project, ProjectDetail, ProjectInput, ProjectStatus, Reminder,
-    ReminderInput, UserBrief,
+    ApiError, BreakdownInput, Company, Customer, CustomerDetail, CustomerInput, CustomerKind,
+    Dashboard, FileDownload, Inquiry, InquiryCreate, InquiryDetail, InquiryGroup, InquiryItem,
+    InquiryStatus, JobState, LvDetail, LvDuplicateRequest, LvExport, LvImportRequest,
+    LvMaterialInput, LvMaterials, LvMetaUpdate, LvStatus, LvSummary, MaterialPrice, MaterialSource,
+    PriceEntry, PriceSearch, PriceUpdateRequest, Project, ProjectDetail, ProjectInput,
+    ProjectStatus, Reminder, ReminderInput, ReplyUpload, Supplier, SupplierInput, SupplierPrice,
+    SupplierPriceInput, SupplierPriceStatus, UserBrief,
 };
 use axum::Router;
 use axum::body::Body;
@@ -29,6 +32,7 @@ struct Api {
     token: String,
     pool: db::PgPool,
     tag: String,
+    state: AppState,
 }
 
 impl Api {
@@ -57,10 +61,11 @@ impl Api {
         std::fs::create_dir_all(&dir).unwrap();
         let state = AppState::new(pool.clone(), Config::for_tests(&dir));
         Some(Api {
-            app: crate::app::public_router(state),
+            app: crate::app::public_router(state.clone()),
             token,
             pool,
             tag,
+            state,
         })
     }
 
@@ -682,6 +687,15 @@ async fn own_offers_become_price_references() {
             .find(|p| p.kurztext.value.is_some() && p.oz.value.is_some())
             .unwrap();
     let oz = pos.oz.value.clone().unwrap();
+    // Eindeutige EPs je Lauf: Gleicher Kurztext zum gleichen Preis zählt in den Vorschlägen nur
+    // einmal, Reste früherer Läufe würden die Referenz dieses Laufs sonst verdecken.
+    let n = api
+        .tag
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)))
+        % 9000
+        + 1000;
+    let (ep1, ep2) = (format!("{n}.37"), format!("{n}.11"));
     let set_ep = |revision: i32, ep: &str| PriceUpdateRequest {
         revision,
         prices: vec![PriceEntry {
@@ -693,7 +707,7 @@ async fn own_offers_become_price_references() {
         .ok(
             Method::PUT,
             &format!("/api/v1/lvs/{a_id}/prices"),
-            Some(&set_ep(a.summary.revision, "13.37")),
+            Some(&set_ep(a.summary.revision, &ep1)),
         )
         .await;
     let refs_of = |s: &[api_types::client::PriceSuggestion]| -> Vec<api_types::client::PriceRef> {
@@ -702,9 +716,12 @@ async fn own_offers_become_price_references() {
             .map(|s| s.refs.clone())
             .unwrap_or_default()
     };
+    // Nur Referenzen aus Angeboten dieses Tests: Die Datenbank teilen sich alle Tests und Läufe.
+    let ours =
+        |r: &api_types::client::PriceRef| r.own_status.is_some() && r.lv_name.contains(&api.tag);
     let mine = |refs: &[api_types::client::PriceRef], ep: &str| {
         refs.iter()
-            .any(|r| r.ep == ep.parse::<Decimal>().unwrap() && r.own_status.is_some())
+            .any(|r| r.ep == ep.parse::<Decimal>().unwrap() && ours(r))
     };
     // Entwurf: noch keine Referenz.
     let s: Vec<api_types::client::PriceSuggestion> = api
@@ -714,7 +731,7 @@ async fn own_offers_become_price_references() {
             NONE,
         )
         .await;
-    assert!(!mine(&refs_of(&s), "13.37"));
+    assert!(!mine(&refs_of(&s), &ep1));
 
     let mut meta = LvMetaUpdate {
         name: format!("Kita {} A", api.tag),
@@ -740,8 +757,8 @@ async fn own_offers_become_price_references() {
         )
         .await;
     let refs = refs_of(&s);
-    assert!(mine(&refs, "13.37"), "{refs:?}");
-    let r = refs.iter().find(|r| r.own_status.is_some()).unwrap();
+    assert!(mine(&refs, &ep1), "{refs:?}");
+    let r = refs.iter().find(|r| ours(r)).unwrap();
     assert_eq!(r.own_status, Some(LvStatus::Abgegeben));
     assert!(r.key.starts_with('p'));
     assert!(r.lv_name.contains(&meta.name), "{}", r.lv_name);
@@ -760,14 +777,14 @@ async fn own_offers_become_price_references() {
             NONE,
         )
         .await;
-    assert!(!mine(&refs_of(&s), "13.37"));
+    assert!(!mine(&refs_of(&s), &ep1));
 
     // Neuer Preis im abgegebenen Angebot: Historie zieht nach.
     let _: LvDetail = api
         .ok(
             Method::PUT,
             &format!("/api/v1/lvs/{a_id}/prices"),
-            Some(&set_ep(priced.summary.revision, "14.11")),
+            Some(&set_ep(priced.summary.revision, &ep2)),
         )
         .await;
     let s: Vec<api_types::client::PriceSuggestion> = api
@@ -778,7 +795,7 @@ async fn own_offers_become_price_references() {
         )
         .await;
     let refs = refs_of(&s);
-    assert!(mine(&refs, "14.11") && !mine(&refs, "13.37"), "{refs:?}");
+    assert!(mine(&refs, &ep2) && !mine(&refs, &ep1), "{refs:?}");
 
     // Zurückgezogen: keine Referenz mehr.
     meta.status = LvStatus::Zurueckgezogen;
@@ -796,7 +813,7 @@ async fn own_offers_become_price_references() {
             NONE,
         )
         .await;
-    assert!(!mine(&refs_of(&s), "14.11"));
+    assert!(!mine(&refs_of(&s), &ep2));
 
     for id in [a_id, b_id] {
         let (s, _) = api
@@ -804,4 +821,310 @@ async fn own_offers_become_price_references() {
             .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
     }
+}
+
+/// Einkauf über HTTP: Lieferant, Materialbedarf, Anfrage mit Excel, Versand von Hand, Antworten
+/// per Upload und Mail, Preis bestätigen, Aufgliederung, Löschregeln.
+#[tokio::test]
+async fn purchasing_cycle_over_http() {
+    let Some(api) = Api::new("kalkulator").await else {
+        return;
+    };
+    let t = api.tag.clone();
+    let lv: LvDetail = api
+        .ok(
+            Method::POST,
+            "/api/v1/lvs",
+            Some(&LvImportRequest {
+                file_name: "kita.x83".into(),
+                data_base64: B64.encode(KITA),
+                project_id: None,
+            }),
+        )
+        .await;
+    let id = lv.summary.id;
+    let oz = lv
+        .lv
+        .positions()
+        .find_map(|p| p.oz.value.clone())
+        .unwrap()
+        .to_string();
+
+    // Lieferant: unbekannte Warengruppe abgelehnt, doppelte zusammengefasst.
+    let mut si = SupplierInput {
+        name: format!("Baustoff {t}"),
+        email: "verkauf@baustoff.example".into(),
+        categories: vec!["erfunden".into()],
+        ..Default::default()
+    };
+    api.err(
+        Method::POST,
+        "/api/v1/suppliers",
+        Some(serde_json::to_string(&si).unwrap()),
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    si.categories = vec!["schuettgut".into(), "schuettgut".into()];
+    let s: Supplier = api.ok(Method::POST, "/api/v1/suppliers", Some(&si)).await;
+    assert_eq!(s.categories, ["schuettgut"]);
+
+    // Material: OZ muss es im LV geben.
+    let mut mi = LvMaterialInput {
+        oz: "99.99.9999".into(),
+        kategorie: "schuettgut".into(),
+        bezeichnung: format!("Schotter 0/32 {t}"),
+        einheit: "t".into(),
+        menge_je_einheit: "0.4".parse().unwrap(),
+        verlust_pct: Decimal::from(5),
+    };
+    let mpath = format!("/api/v1/lvs/{id}/materials");
+    api.err(
+        Method::POST,
+        &mpath,
+        Some(serde_json::to_string(&mi).unwrap()),
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    mi.oz = oz.clone();
+    let m: LvMaterials = api.ok(Method::POST, &mpath, Some(&mi)).await;
+    assert_eq!(m.materials.len(), 1);
+    let mat = m.materials[0].clone();
+    assert_eq!(mat.source, MaterialSource::Manuell);
+    assert!(m.job.is_none());
+    let m: LvMaterials = api
+        .ok(Method::POST, &format!("{mpath}/extract"), NONE)
+        .await;
+    assert_eq!(m.job.as_ref().map(|j| j.state), Some(JobState::Wartet));
+
+    // Anfrage anlegen: Entwurf mit Nummer, Mail nur als Text (Modus „Nur Dokumente“).
+    let created: Vec<Inquiry> = api
+        .ok(
+            Method::POST,
+            "/api/v1/inquiries",
+            Some(&InquiryCreate {
+                lv_id: Some(id),
+                reply_by: None,
+                valid_until: Some(m.needed_until),
+                message: String::new(),
+                groups: vec![InquiryGroup {
+                    supplier_id: s.id,
+                    items: vec![InquiryItem {
+                        bezeichnung: mi.bezeichnung.clone(),
+                        einheit: "t".into(),
+                        menge: "42.5".parse().unwrap(),
+                    }],
+                }],
+            }),
+        )
+        .await;
+    let inq = &created[0];
+    assert!(inq.nr.starts_with("ANF-"), "{}", inq.nr);
+    assert_eq!(inq.status, InquiryStatus::Entwurf);
+    let ipath = format!("/api/v1/inquiries/{}", inq.id);
+    let d: InquiryDetail = api.ok(Method::GET, &ipath, NONE).await;
+    assert!(!d.mail.can_send && d.mail.reason.is_some());
+    assert!(
+        d.mail.body.contains("42,5 t Schotter 0/32"),
+        "{}",
+        d.mail.body
+    );
+    let doc: FileDownload = api
+        .ok(Method::GET, &format!("{ipath}/document"), NONE)
+        .await;
+    assert!(doc.file_name.ends_with(".xlsx"));
+    assert!(!B64.decode(doc.data_base64).unwrap().is_empty());
+    api.err(
+        Method::POST,
+        &format!("{ipath}/send"),
+        None,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    let d: InquiryDetail = api.ok(Method::POST, &format!("{ipath}/sent"), NONE).await;
+    assert_eq!(d.inquiry.status, InquiryStatus::Versendet);
+    assert_eq!(d.inquiry.sent_via.as_deref(), Some("selbst"));
+
+    // Antwort von Hand: wartet aufs Auslesen, Anfrage gilt als beantwortet.
+    let d: InquiryDetail = api
+        .ok(
+            Method::POST,
+            &format!("{ipath}/replies"),
+            Some(&ReplyUpload {
+                text: "Schotter 18,50 €/t".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert_eq!(d.inquiry.status, InquiryStatus::Beantwortet);
+    assert_eq!(d.replies[0].parse_state, JobState::Wartet);
+
+    // Antwort per Mail (wie aus dem IMAP-Postfach), zweimal derselbe Eingang zählt einmal.
+    let raw = format!(
+        "From: Baustoff <verkauf@baustoff.example>\r\nSubject: AW: Preisanfrage {}\r\n\
+         Message-ID: <{t}@baustoff.example>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\n\
+         Content-Type: text/plain\r\n\r\nSiehe Anhang.\r\n--b\r\n\
+         Content-Type: text/csv; name=\"preise.csv\"\r\n\
+         Content-Disposition: attachment; filename=\"preise.csv\"\r\n\r\n\
+         Schotter 0/32;18,50\r\n--b--\r\n",
+        inq.nr.to_lowercase()
+    );
+    let store = |raw: String| {
+        let state = api.state.clone();
+        async move { crate::inquiries::store_mail(&state, raw.as_bytes()).await }
+    };
+    assert_eq!(store(raw.clone()).await, Ok(true));
+    assert_eq!(store(raw.clone()).await, Ok(true));
+    let unknown = raw.replace(&inq.nr.to_lowercase(), "ANF-1999-9999");
+    assert_eq!(store(unknown).await, Ok(false));
+    let d: InquiryDetail = api.ok(Method::GET, &ipath, NONE).await;
+    assert_eq!(d.replies.len(), 2);
+    let mail_reply = d.replies.iter().find(|r| r.source == "mail").unwrap();
+    assert_eq!(mail_reply.files.len(), 1);
+    let f: FileDownload = api
+        .ok(
+            Method::GET,
+            &format!("{ipath}/replies/{}/files/0", mail_reply.id),
+            NONE,
+        )
+        .await;
+    assert_eq!(B64.decode(f.data_base64).unwrap(), b"Schotter 0/32;18,50");
+    let row = db::inquiries::reply(&api.pool, mail_reply.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.text
+            .contains("=== Anhang: preise.csv ===\nSchotter 0/32;18,50"),
+        "{}",
+        row.text
+    );
+
+    // Ausgelesener Preis ist erst ein Vorschlag und zählt nicht für den Materialbedarf.
+    db::inquiries::finish_reply(
+        &api.pool,
+        mail_reply.id,
+        Ok(&[db::inquiries::ParsedPrice {
+            bezeichnung: mi.bezeichnung.clone(),
+            einheit: "t".into(),
+            ep: "18.5".into(),
+            mindestmenge: None,
+            gueltig_bis: Some(m.needed_until + chrono::Days::new(30)),
+            hinweis: String::new(),
+        }]),
+    )
+    .await
+    .unwrap();
+    let d: InquiryDetail = api.ok(Method::GET, &ipath, NONE).await;
+    let p = d.prices[0].clone();
+    assert_eq!(p.status, SupplierPriceStatus::Vorschlag);
+    let m: LvMaterials = api.ok(Method::GET, &mpath, NONE).await;
+    let hit = |m: &LvMaterials| {
+        m.prices
+            .iter()
+            .flat_map(|h| h.prices.iter().map(move |x| (h.material_id, x)))
+            .find(|(_, x)| x.id == p.id)
+            .map(|(mid, x)| (mid, x.ep))
+    };
+    assert_eq!(hit(&m), None);
+
+    // Bestätigen (mit Korrektur): jetzt passt er zur Materialzeile.
+    let confirmed: SupplierPrice = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/supplier-prices/{}", p.id),
+            Some(&SupplierPriceInput {
+                supplier_id: s.id,
+                inquiry_id: Some(inq.id),
+                bezeichnung: p.bezeichnung.clone(),
+                einheit: "t".into(),
+                ep: "18.4".parse().unwrap(),
+                mindestmenge: None,
+                gueltig_bis: p.gueltig_bis,
+                hinweis: String::new(),
+            }),
+        )
+        .await;
+    assert_eq!(confirmed.status, SupplierPriceStatus::Bestaetigt);
+    let m: LvMaterials = api.ok(Method::GET, &mpath, NONE).await;
+    assert_eq!(hit(&m), Some((mat.id, "18.4".parse().unwrap())));
+    let found: Vec<SupplierPrice> = api
+        .ok(
+            Method::GET,
+            &format!("/api/v1/supplier-prices?q=Schotter%200%2F32%20{t}"),
+            NONE,
+        )
+        .await;
+    assert!(found.iter().any(|f| f.id == p.id));
+
+    // Aufgliederung speichern: Minuten, Gerät, Materialpreis mit Verweis.
+    let m: LvMaterials = api
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/lvs/{id}/breakdown/{oz}"),
+            Some(&BreakdownInput {
+                minuten: Decimal::from(30),
+                geraet: Decimal::from(2),
+                fremd: Decimal::ZERO,
+                prices: vec![MaterialPrice {
+                    material_id: mat.id,
+                    preis: Some("18.4".parse().unwrap()),
+                    preis_ref: Some(p.id),
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(m.breakdowns.len(), 1);
+    assert_eq!(m.breakdowns[0].minuten, Decimal::from(30));
+    assert_eq!(m.materials[0].preis_ref, Some(p.id));
+    let mats: Vec<_> = m.materials.iter().collect();
+    let sum = api_types::client::breakdown_sum(
+        &m.breakdowns[0],
+        &mats,
+        Decimal::from(60),
+        Decimal::from(20),
+    );
+    // (30/60 · 60 + 0,4 · 1,05 · 18,4 + 2) · 1,2 = 47,67
+    assert_eq!(sum.ep, "47.67".parse::<Decimal>().unwrap());
+
+    // Lieferant mit Anfragen lässt sich nicht löschen; gelöschter Preis lässt den Betrag stehen.
+    api.err(
+        Method::DELETE,
+        &format!("/api/v1/suppliers/{}", s.id),
+        None,
+        StatusCode::CONFLICT,
+        "in_use",
+    )
+    .await;
+    let (st, _) = api
+        .raw(
+            Method::DELETE,
+            &format!("/api/v1/supplier-prices/{}", p.id),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let m: LvMaterials = api.ok(Method::GET, &mpath, NONE).await;
+    assert_eq!(m.materials[0].preis_ref, None);
+    assert_eq!(m.materials[0].preis, Some("18.4".parse().unwrap()));
+
+    let (st, _) = api.raw(Method::DELETE, &ipath, None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let dir = api.state.cfg.data_dir.join("inquiries");
+    assert!(!dir.join(inq.id.to_string()).exists());
+    let (st, _) = api
+        .raw(Method::DELETE, &format!("/api/v1/suppliers/{}", s.id), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let m: LvMaterials = api
+        .ok(Method::DELETE, &format!("{mpath}/{}", mat.id), NONE)
+        .await;
+    assert!(m.materials.is_empty());
+    let (st, _) = api
+        .raw(Method::DELETE, &format!("/api/v1/lvs/{id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 }

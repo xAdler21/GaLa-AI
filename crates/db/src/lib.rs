@@ -6,6 +6,8 @@
 //! - `0100`–`0199`: Dokumenten-Index (Dokumente, Chunks, Index-Aufgaben)
 //! - `0200`–`0299`: LV-/Preis-Domäne (M1 ff.)
 //! - `0300`–`0399`: Stammdaten und Angebotsverwaltung (Kunden, Projekte, Wiedervorlagen)
+//! - `0400`–`0499`: Einkauf (Lieferanten, Materialbedarf, Anfragen, Lieferantenpreise,
+//!   Aufgliederung)
 //!
 //! Queries laufen zur Laufzeit (`sqlx::query`), nicht über die `query!`-Makros, damit der
 //! Build keine Datenbank braucht.
@@ -20,13 +22,17 @@ pub mod counters;
 pub mod customers;
 pub mod ek;
 pub mod index_status;
+pub mod inquiries;
 pub mod lvs;
+pub mod materials;
 pub mod prices;
 pub mod projects;
 pub mod releases;
 pub mod reminders;
 pub mod sessions;
 pub mod settings;
+pub mod supplier_prices;
+pub mod suppliers;
 pub mod users;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

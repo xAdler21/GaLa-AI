@@ -110,6 +110,8 @@ struct CompanyForm {
     terms: RwSignal<String>,
     intro: RwSignal<String>,
     closing: RwSignal<String>,
+    mittellohn: RwSignal<Decimal>,
+    zuschlag: RwSignal<Decimal>,
 }
 
 impl CompanyForm {
@@ -133,6 +135,8 @@ impl CompanyForm {
             terms: s(),
             intro: s(),
             closing: s(),
+            mittellohn: RwSignal::new(Decimal::ZERO),
+            zuschlag: RwSignal::new(Decimal::ZERO),
         }
     }
 
@@ -154,12 +158,25 @@ impl CompanyForm {
         self.terms.set(c.payment_terms.clone());
         self.intro.set(c.offer_intro.clone());
         self.closing.set(c.offer_closing.clone());
+        self.mittellohn.set(c.mittellohn);
+        self.zuschlag.set(c.zuschlag_pct);
     }
 
     fn read(&self) -> Result<Company, &'static str> {
         let g = |s: RwSignal<String>| s.get_untracked();
         let vat = self.vat.get_untracked();
         let days = check_offer_values(vat, &g(self.days))?;
+        let (mittellohn, zuschlag_pct) = (
+            self.mittellohn.get_untracked(),
+            self.zuschlag.get_untracked(),
+        );
+        // Grenzen wie im Server (`dashboard.rs`).
+        if mittellohn < Decimal::ZERO || mittellohn > Decimal::from(1000) {
+            return Err("Der Mittellohn muss zwischen 0 und 1.000 € liegen.");
+        }
+        if zuschlag_pct < Decimal::ZERO || zuschlag_pct > Decimal::from(500) {
+            return Err("Der Zuschlag muss zwischen 0 und 500 % liegen.");
+        }
         Ok(Company {
             name: g(self.name),
             street: g(self.street),
@@ -178,6 +195,8 @@ impl CompanyForm {
             payment_terms: g(self.terms),
             offer_intro: g(self.intro),
             offer_closing: g(self.closing),
+            mittellohn,
+            zuschlag_pct,
         })
     }
 }
@@ -553,6 +572,12 @@ fn CompanyEditor(form: CompanyForm, saved: StoredValue<Company>) -> impl IntoVie
                         {span2(view! { <TextArea label="Schlusstext" value=form.closing rows=3/> }.into_any())}
                     </div>
                 </Section>
+                <Section icon=Ic::Euro title="Kalkulation" desc="Für die Aufgliederung eines Einheitspreises in Lohn, Material, Gerät und Fremdleistung.">
+                    <div class="form-grid">
+                        <DecimalField label="Mittellohn" value=form.mittellohn suffix="€/h" hint="Lohn = Minuten / 60 · Mittellohn"/>
+                        <DecimalField label="Zuschlag" value=form.zuschlag suffix="%" hint="Gemeinkosten, Wagnis und Gewinn auf alle Teile"/>
+                    </div>
+                </Section>
             </fieldset>
             {move || admin.get().then(|| view! {
                 <div class="settings-savebar">
@@ -649,7 +674,7 @@ fn ShortcutsTab() -> impl IntoView {
         .iter()
         .enumerate()
         .map(|(i, n)| (format!("Alt+{}", i + 1), n.3.to_string()))
-        .chain([("Alt+8".to_string(), "Einstellungen".to_string())])
+        .chain([("Alt+0".to_string(), "Einstellungen".to_string())])
         .collect();
     let (first, rest) = SHORTCUTS.split_at(1);
     view! {

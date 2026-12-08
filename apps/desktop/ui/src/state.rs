@@ -36,6 +36,9 @@ pub enum Route {
     Reminders,
     Prices,
     Chat,
+    Inquiries,
+    Inquiry(Uuid),
+    Suppliers,
     Settings,
 }
 
@@ -46,6 +49,7 @@ impl Route {
             Route::Offer(_) | Route::OfferPrint(_) => Route::Offers,
             Route::Project(_) => Route::Projects,
             Route::Customer(_) => Route::Customers,
+            Route::Inquiry(_) => Route::Inquiries,
             r => r.clone(),
         }
     }
@@ -59,6 +63,8 @@ impl Route {
             Route::Reminders => "Wiedervorlagen",
             Route::Prices => "Preisauskunft",
             Route::Chat => "Assistent",
+            Route::Inquiries => "Preisanfragen",
+            Route::Suppliers => "Lieferanten",
             Route::Settings => "Einstellungen",
             _ => "",
         }
@@ -74,6 +80,8 @@ impl Route {
             Route::Reminders => Some("reminders"),
             Route::Prices => Some("prices"),
             Route::Chat => Some("chat"),
+            Route::Inquiries => Some("inquiries"),
+            Route::Suppliers => Some("suppliers"),
             Route::Settings => Some("settings"),
             _ => None,
         }
@@ -88,6 +96,8 @@ impl Route {
             Route::Reminders,
             Route::Prices,
             Route::Chat,
+            Route::Inquiries,
+            Route::Suppliers,
             Route::Settings,
         ]
         .into_iter()

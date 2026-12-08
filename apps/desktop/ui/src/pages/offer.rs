@@ -1,7 +1,7 @@
 //! Angebotsbearbeitung: LV als Tabelle, Einheitspreise eingeben (speichert sofort, eine Anfrage
 //! nach der anderen), Preisvorschläge aus früheren Preisen (Preis-Engine, lokal gerechnet) und
 //! Einkaufspreise übernehmen, Angebotsdaten, Summen, Abgabe exportieren, drucken, duplizieren,
-//! löschen.
+//! löschen. Der Reiter „Material und Einkauf“ steht in `material.rs`.
 
 use std::collections::HashMap;
 
@@ -21,9 +21,10 @@ use wasm_bindgen::JsCast;
 use crate::api;
 use crate::components::{
     DateField, DecimalField, DueBadge, EmptyState, Ic, Icon, KeyValues, LoadError, LvStatusBadge,
-    Modal, SearchBox, SelectField, Skeleton, TextArea, TextField,
+    Modal, SearchBox, SelectField, Skeleton, Tabs, TextArea, TextField,
 };
 use crate::fmt;
+use crate::pages::material::{MaterialTab, PosInfo};
 use crate::pages::offers::DuplicateDialog;
 use crate::pages::reminders::ReminderDialog;
 use crate::state::{Ctx, Route, storage_get, storage_set};
@@ -346,6 +347,7 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
     let dup_open = RwSignal::new(false);
     let reminder_open = RwSignal::new(false);
     let generation = StoredValue::new(0u64);
+    let tab = RwSignal::new("lv");
 
     let load = move || {
         generation.update_value(|g| *g += 1);
@@ -513,6 +515,35 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
         p.ep_text.set(fmt::ep(ep));
         enqueue(p);
     };
+
+    // EP aus der Aufgliederung (Reiter Material) in die Position übernehmen.
+    let take_ep = move |(oz, ep): (String, Decimal)| {
+        let row = rows.with_untracked(|rs| {
+            rs.iter().find_map(|r| match r {
+                Row::Pos(p) if p.oz.to_string() == oz => Some(p.clone()),
+                _ => None,
+            })
+        });
+        if let Some(p) = row {
+            take_price(&p, ep);
+            ctx.ok(format!("EP {} € in Position {oz} übernommen", fmt::ep(ep)));
+        }
+    };
+    let positions = Memo::new(move |_| {
+        rows.with(|rs| {
+            rs.iter()
+                .filter_map(|r| match r {
+                    Row::Pos(p) => Some(PosInfo {
+                        oz: p.oz.to_string(),
+                        kurztext: p.kurztext.clone(),
+                        menge: p.menge,
+                        einheit: p.einheit.clone(),
+                    }),
+                    Row::Title { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
 
     let take_all = move || {
         let list = rows.with_untracked(|rs| {
@@ -851,7 +882,12 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
                         </details>
                     })}
                     {info}
-                    {table}
+                    <Tabs active=tab tabs=vec![("lv", "Leistungsverzeichnis"), ("material", "Material und Einkauf")]/>
+                    {move || if tab.get() == "material" {
+                        view! { <MaterialTab lv=id positions on_take_ep=Callback::new(take_ep)/> }.into_any()
+                    } else {
+                        table().into_any()
+                    }}
                 }.into_any(),
             }}
             {move || (meta_open.get()).then(|| summary.get_untracked().map(|s| view! {

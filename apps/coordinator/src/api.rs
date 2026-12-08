@@ -41,6 +41,9 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(crate::projects::router())
         .merge(crate::reminders::router())
         .merge(crate::dashboard::router())
+        .merge(crate::suppliers::router())
+        .merge(crate::materials::router())
+        .merge(crate::inquiries::router())
         .layer(middleware::from_fn_with_state(
             state,
             maintenance::middleware,

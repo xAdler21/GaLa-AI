@@ -178,7 +178,7 @@ async fn chat_stream(
 /// Steuerzeichen. Im Pfadteil vor `?` ist `%` verboten, weil die URL-Normalisierung `%2e%2e`
 /// wie `..` behandelt; die Oberfläche setzt dort nur UUIDs und ASCII ein. Der Query-String darf
 /// Prozent-Kodierung und Punkte enthalten (Suchbegriffe).
-fn check_api_path(path: &str) -> CmdResult<&str> {
+pub(crate) fn check_api_path(path: &str) -> CmdResult<&str> {
     let route = path.split('?').next().unwrap_or_default();
     let ok = path.starts_with('/')
         && !path.starts_with("//")
@@ -246,6 +246,7 @@ fn main() {
             lvs::lv_delete,
             lvs::lv_suggestions,
             lvs::lv_export,
+            lvs::download_file,
             lvs::show_in_folder,
             updates::check_update,
             updates::install_update,

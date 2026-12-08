@@ -10,9 +10,9 @@ use crate::components::{ConfirmHost, Ic, Icon, Kbd, ToastHost};
 use crate::fmt;
 use crate::pages::{
     chat::ChatPage, customers::CustomerPage, customers::CustomersPage, dashboard::DashboardPage,
-    offer::OfferPage, offers::OffersPage, prices::PricesPage, print::OfferPrintPage,
-    projects::ProjectPage, projects::ProjectsPage, reminders::RemindersPage,
-    settings::SettingsPage,
+    inquiries::InquiriesPage, inquiries::InquiryPage, offer::OfferPage, offers::OffersPage,
+    prices::PricesPage, print::OfferPrintPage, projects::ProjectPage, projects::ProjectsPage,
+    reminders::RemindersPage, settings::SettingsPage, suppliers::SuppliersPage,
 };
 use crate::palette::Palette;
 use crate::state::{Ctx, Route, Screen, Theme, UpdateState};
@@ -27,6 +27,8 @@ pub const NAV: &[(&str, Route, Ic, &str)] = &[
     ("Arbeit", Route::Reminders, Ic::Bell, "Wiedervorlagen"),
     ("Arbeit", Route::Prices, Ic::Euro, "Preisauskunft"),
     ("Arbeit", Route::Chat, Ic::Chat, "Assistent"),
+    ("Einkauf", Route::Inquiries, Ic::Mail, "Preisanfragen"),
+    ("Einkauf", Route::Suppliers, Ic::Building, "Lieferanten"),
 ];
 
 /// Abmelden: Server informieren, alles vom Nutzer verwerfen, zur Anmeldung. Bei
@@ -42,13 +44,12 @@ pub fn logout(ctx: Ctx) {
     });
 }
 
-/// Ziel für Alt+Ziffer. Nur die Ziffernreihe: Alt plus Nummernblock tippt unter Windows
-/// Sonderzeichen (Alt+0176 = °).
+/// Ziel für Alt+Ziffer: 1–9 die Seitenleiste, 0 die Einstellungen. Nur die Ziffernreihe: Alt
+/// plus Nummernblock tippt unter Windows Sonderzeichen (Alt+0176 = °).
 fn alt_nav_target(code: &str) -> Option<Route> {
     match code.strip_prefix("Digit")?.parse::<usize>().ok()? {
-        i @ 1..=7 => NAV.get(i - 1).map(|n| n.1.clone()),
-        8 => Some(Route::Settings),
-        _ => None,
+        0 => Some(Route::Settings),
+        i => NAV.get(i - 1).map(|n| n.1.clone()),
     }
 }
 
@@ -155,6 +156,9 @@ pub fn Shell() -> impl IntoView {
                             Route::Reminders => view! { <RemindersPage/> }.into_any(),
                             Route::Prices => view! { <PricesPage/> }.into_any(),
                             Route::Chat => view! { <ChatPage/> }.into_any(),
+                            Route::Inquiries => view! { <InquiriesPage/> }.into_any(),
+                            Route::Inquiry(id) => view! { <InquiryPage id/> }.into_any(),
+                            Route::Suppliers => view! { <SuppliersPage/> }.into_any(),
                             Route::Settings => view! { <SettingsPage/> }.into_any(),
                         }
                     }}
@@ -232,7 +236,7 @@ fn Sidebar(due_count: Signal<usize>) -> impl IntoView {
             <nav class="side-nav">
                 {groups}
                 <div class="nav-label">"System"</div>
-                {item(Route::Settings, Ic::Settings, "Einstellungen", "Alt+8".into())}
+                {item(Route::Settings, Ic::Settings, "Einstellungen", "Alt+0".into())}
             </nav>
             <div class="side-foot menu-wrap">
                 <button class="user-chip" title="Konto"
@@ -307,8 +311,9 @@ mod tests {
     fn alt_nav_only_digit_row() {
         assert_eq!(alt_nav_target("Digit1"), Some(Route::Dashboard));
         assert_eq!(alt_nav_target("Digit2"), Some(Route::Offers));
-        assert_eq!(alt_nav_target("Digit8"), Some(Route::Settings));
-        assert_eq!(alt_nav_target("Digit9"), None);
+        assert_eq!(alt_nav_target("Digit9"), Some(Route::Suppliers));
+        assert_eq!(alt_nav_target("Digit0"), Some(Route::Settings));
+        assert_eq!(alt_nav_target("Digit10"), None);
         assert_eq!(alt_nav_target("Numpad2"), None);
         assert_eq!(alt_nav_target("KeyA"), None);
     }

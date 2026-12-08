@@ -329,7 +329,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .chip .count { font-size: .75rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .chip.active .count { color: var(--accent); }
-.tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; overflow-x: auto; }
+.tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; overflow-x: auto; overflow-y: hidden; }
 .tabs button {
   background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
   padding: .55rem .8rem; font-weight: 580; color: var(--text-2); cursor: pointer; white-space: nowrap;

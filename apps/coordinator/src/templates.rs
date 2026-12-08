@@ -55,6 +55,20 @@ pub struct SettingsView {
     pub min_client_version: String,
 }
 
+/// Preisanfragen: Versandmodus und Zustand von SMTP/IMAP (ohne Zugangsdaten).
+pub struct MailView {
+    /// `documents_only` oder `approve_then_send`.
+    pub mode: String,
+    /// Absender, wenn der Versand eingerichtet ist.
+    pub smtp_from: Option<String>,
+    /// Host und Postfach, wenn der Abruf eingerichtet ist.
+    pub imap: Option<String>,
+    /// `GALA_IMAP_URL` ist gesetzt, aber unlesbar.
+    pub imap_invalid: Option<String>,
+    pub last_poll: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Preis-Engine: Baupreisindex zum Bearbeiten und aktuelle Stellschrauben.
 pub struct PriceEngineView {
     pub label: String,
@@ -192,6 +206,7 @@ pub struct DashboardTemplate {
     pub index: IndexStatusView,
     pub settings: SettingsView,
     pub price_engine: PriceEngineView,
+    pub mail: MailView,
     pub releases: Vec<ReleaseView>,
     pub users: Vec<UserView>,
     pub audit: Vec<AuditView>,
@@ -298,6 +313,14 @@ mod tests {
                 latest: Some("Q1/2024: 118,4".into()),
                 params: None,
             },
+            mail: MailView {
+                mode: "documents_only".into(),
+                smtp_from: None,
+                imap: Some("mail.example.de / INBOX".into()),
+                imap_invalid: None,
+                last_poll: Some("08.12.2026 10:00".into()),
+                last_error: Some("Anmeldung fehlgeschlagen".into()),
+            },
             releases: vec![],
             users: vec![],
             audit: vec![],
@@ -316,6 +339,11 @@ mod tests {
         assert!(html.contains("action=\"/admin/price-index\""));
         assert!(html.contains("Q1/2024 118,4</textarea>"));
         assert!(html.contains("Standardwerte"));
+        assert!(html.contains("action=\"/admin/inquiry-mode\""));
+        assert!(html.contains("value=\"documents_only\" checked"));
+        assert!(html.contains("mail.example.de / INBOX"));
+        assert!(html.contains("Anmeldung fehlgeschlagen"));
+        assert!(!html.contains("action=\"/admin/mail-test\""));
     }
 
     fn sample_index() -> IndexStatusView {

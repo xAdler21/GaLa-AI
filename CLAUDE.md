@@ -57,11 +57,18 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
   - `GET /reminders`, `POST /reminders`, `PUT|DELETE /reminders/{id}` (Wiedervorlagen)
   - `GET /dashboard` (Kennzahlen, fällige Angebote und Wiedervorlagen), `GET /users`
   - `GET /company`, `PUT /company` (Firmendaten; nur Admins, sonst 403 `forbidden`)
+  - Einkauf (siehe „Einkauf“):
+    - `GET|POST /suppliers` (`?q=&archived=`), `GET|PUT|DELETE /suppliers/{id}` (Lieferanten; Löschen mit Anfragen → 409 `in_use`)
+    - `GET|POST /lvs/{id}/materials`, `PUT|DELETE /lvs/{id}/materials/{material_id}`, `POST /lvs/{id}/materials/extract`, `PUT /lvs/{id}/breakdown/{oz}` (alle antworten mit `LvMaterials`)
+    - `GET|POST /inquiries` (`?lv_id=&supplier_id=&status=`; POST legt je Lieferant eine Anfrage an), `GET|PUT|DELETE /inquiries/{id}`, `GET /inquiries/{id}/document` (Excel), `POST /inquiries/{id}/send` (SMTP), `POST /inquiries/{id}/sent` (von Hand versendet)
+    - `POST /inquiries/{id}/replies` (Upload, `ReplyUpload`), `POST /inquiries/{id}/replies/{reply_id}/parse` (neu auslesen), `GET /inquiries/{id}/replies/{reply_id}/files/{index}`
+    - `GET|POST /supplier-prices` (`?q=&supplier_id=`; POST legt bestätigt an), `PUT|DELETE /supplier-prices/{id}` (PUT ändert und bestätigt)
+    - Datei-Antworten sind `FileDownload` (Base64); die App speichert sie mit dem Tauri-Command `download_file` im Download-Ordner.
   - `GET /updates/{target}/{arch}/{current_version}`
 - **Auth:** `Authorization: Bearer <token>`. In der DB liegt nur der SHA-256-Hash des Tokens.
 - **Wartungsmodus:** Alles außer `health`, `auth/*` und `updates/*` antwortet mit 503 und `ApiError { code: "maintenance" }`.
 - **Netzwerk:** Die App macht alle HTTP-Aufrufe im Rust-Teil (reqwest, Windows-Zertifikatsspeicher). Der Coordinator braucht deshalb kein CORS. Neue Routen ruft die Oberfläche über den allgemeinen Tauri-Command `api` (`method`, `path`, `body`) auf; er nimmt nur Pfade unter `/api/v1` an und hängt das Token an.
-- **Allgemeine Fehlercodes:** `forbidden` (403): Aktion nur für Admins. `in_use` (409): Kunde oder Projekt wird noch verwendet und lässt sich nicht löschen.
+- **Allgemeine Fehlercodes:** `forbidden` (403): Aktion nur für Admins. `in_use` (409): Kunde, Projekt oder Lieferant wird noch verwendet und lässt sich nicht löschen.
 
 ### Desktop-Updates (Tauri-Updater, dynamisches Format)
 - **Updater-Abfrage:** `GET /api/v1/updates/{target}/{arch}/{current_version}`.
@@ -79,7 +86,8 @@ Die DTOs stehen in `crates/api-types/src/client.rs` und sind die einzige Quelle 
 - `claude_access` = `{"enabled": bool, "changed_at": rfc3339|null, "changed_by": string|null}`. Standard ist `false`.
 - `bidder_name` = string: Bieter in Satz 04 der D84. Fehlt er, bleibt der Satz 04 der D83 stehen.
 - `min_client_version` = string (Versionsnummer, leer = keine Grenze): im Admin-Panel setzbar, steht in `GET /health`. Ältere Desktop-Apps erzwingen das Update.
-- `company` = jsonb mit den Feldern von `Company` (Firmendaten), gesetzt über `PUT /api/v1/company`. Unabhängig von `bidder_name`.
+- `company` = jsonb mit den Feldern von `Company` (Firmendaten, dazu `mittellohn` und `zuschlag_pct` für die Aufgliederung), gesetzt über `PUT /api/v1/company`. Unabhängig von `bidder_name`.
+- `inquiry_mode` = `"documents_only"` (Standard: Excel und Mailtext, Versand von Hand) oder `"approve_then_send"` (Versand per Klick über SMTP), im Admin-Panel.
 - `price_index` = `pricing::PriceIndex` (`{"label", "werte": {"Q1/2024": 118.4, …}}`): Baupreisindex für die Preis-Engine, im Admin-Panel gepflegt. Fehlt er, werden Preise nicht fortgeschrieben.
 - `price_params` = `pricing::Params` (Stellschrauben der Preis-Engine), geschrieben von `coordinator backtest --tune --save`. Fehlt es, gelten die Standardwerte.
 
@@ -130,7 +138,11 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 | `GALA_RERANK_URL` | coordinator | Reranker, Standard `http://gala-llm:8082`; `off` schaltet ab |
 | `GALA_EK_SCAN` | coordinator | `0` schaltet das Auslesen der Einkaufspreise ab (Standard an) |
 | `GALA_EMBED_CACHE_DIR` | coordinator (Feature `embed`), worker (vision) | Modell-Cache für BGE-M3 |
-| `PDFIUM_DIR` | worker | Ordner mit libpdfium, falls nicht systemweit installiert |
+| `PDFIUM_DIR` | coordinator, worker | Ordner mit libpdfium, falls nicht systemweit installiert (das Coordinator-Image bringt sie unter `/usr/local/lib/gala` mit) |
+| `GALA_SMTP_URL` | coordinator | Versand der Preisanfragen: `smtps://user:pass@host:465` oder `smtp://user:pass@host:587?tls=required`; leer = kein Versand |
+| `GALA_MAIL_FROM` | coordinator | Absender der Preisanfragen (Antworten müssen in dem Postfach landen, das `GALA_IMAP_URL` abruft) |
+| `GALA_IMAP_URL` | coordinator | Abruf der Antworten: `imaps://user:pass@host:993/INBOX`; leer = nur Upload in der App |
+| `GALA_IMAP_POLL_S` | coordinator | Abrufintervall in Sekunden, 30–86400, Standard 300 |
 | `GALA_OCR_DEVICE` | worker (vision) | `cpu` (Standard, in `deploy/ocr/compose.yml` fest gesetzt). `cuda` nur mit Feature `worker/cuda` |
 | `GALA_WORKER_NAME` | worker | Name in `index_task.worker` und `worker_status`, Standard Hostname. Die compose-Dateien setzen feste Namen |
 | `GALA_VERSION` | coordinator, worker | Versionsnummer des Images, z. B. `0.1.12` (setzt die CI per Build-Argument), erscheint im Admin-Panel. Lokale Builds: `<Cargo-Version>-lokal` |
@@ -169,8 +181,17 @@ Jede VM hat den Linux-Nutzer `claude` mit sudo (NOPASSWD). Den Schlüssel liefer
 - Abschalten: `GALA_EK_SCAN=0` am Coordinator.
 - Vorschläge: `PriceSuggestion.ek`, Trigramm-Ähnlichkeit der Artikelbezeichnung zum Kurztext, Einheit nicht gefiltert (gleiche Einheit zuerst), je Position höchstens 5.
 
+### Einkauf (Lieferanten, Materialbedarf, Preisanfragen, Aufgliederung)
+- **Materialbedarf** (`lv_material`): Zeilen je Position mit Warengruppe (`MATERIAL_CATEGORIES`), Menge je Einheit der Position und Verlust. `POST …/materials/extract` stellt einen Job ein; eine Hintergrundschleife im Coordinator (`materials::run`) liest mit dem LLM je 6 Positionen und ersetzt dabei nur Zeilen mit `source = llm`. Der Stand steht in `LvMaterials.job`.
+- **Preisanfragen:** Nummer `ANF-JJJJ-NNNN` (`counters`), steht im Betreff. Den Mailtext und den Grund, warum nicht per Klick versendet werden kann, liefert der Server (`InquiryMail`). Das Excel baut `export::inquiry_to_xlsx` (gelbe Spalten zum Eintragen).
+- **Antworten:** per IMAP (`mail::run_imap`: `UNSEEN SUBJECT "ANF-"`, Zuordnung über die Nummer; nur zugeordnete Mails werden als gelesen markiert, doppelte Message-IDs zählen einmal) oder als Upload (PDF, Excel, Text, `.eml`). Anhänge liegen unter `$GALA_DATA_DIR/inquiries/<anfrage>/<antwort>/`. Text kommt aus PDF (PDFium, ohne OCR), Tabellen (calamine) und Text.
+- **Preise auslesen:** `inquiries::run_parser` liest jede Antwort mit dem LLM (Text auf 12 000 Zeichen gekürzt). GP muss zu Menge × EP passen. Ergebnis sind Vorschläge (`supplier_price.status = vorschlag`); erst bestätigte Preise erscheinen in `LvMaterials.prices` (gültig bis `needed_until` zuerst, dann gleiche Einheit, dann günstigster).
+- **Aufgliederung** (`lv_breakdown`, `lv_material.preis`): EP = (Lohn + Material + Gerät + Fremd) · (1 + Zuschlag), gerechnet mit `api_types::client::breakdown_sum` in App und Server. Die App übernimmt den EP auf Wunsch in die Position.
+- Beide Hintergrundschleifen wachen über `AppState.work` auf (sonst alle 60 s) und pausieren währenddessen das Auslesen der Einkaufspreise.
+- **Fehlercodes:** `mail_failed` (502): SMTP-Versand gescheitert. `conflict` (409): dieselbe Mail ist schon als Antwort gespeichert.
+
 ### Migrationen
-`crates/db/migrations/`, Nummernkreise siehe `crates/db/src/lib.rs` (`0300`–`0399`: Kunden, Projekte, Wiedervorlagen).
+`crates/db/migrations/`, Nummernkreise siehe `crates/db/src/lib.rs` (`0300`–`0399`: Kunden, Projekte, Wiedervorlagen; `0400`–`0499`: Einkauf).
 
 ## Konventionen
 

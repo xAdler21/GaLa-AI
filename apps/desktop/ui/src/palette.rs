@@ -63,7 +63,7 @@ fn static_items(q: &str) -> Vec<Item> {
             "Einstellungen",
             Action::Go(Route::Settings),
         )
-        .sub("Alt+8"),
+        .sub("Alt+0"),
     );
     let actions = [
         Item::new(

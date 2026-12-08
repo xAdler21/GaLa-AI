@@ -272,7 +272,7 @@ bid_outcome(lv_id, status, our_total, winner_total, rank)
 - Gewichte `softmax(s/τ) · 0,5^(Alter/Halbwertszeit) · Quelle` (Auftrag > Angebot > Nebenangebot, eigene Angebote nach Status). Referenzen unter 5 % des stärksten Gewichts zählen nicht.
 - Lernen: Eigene Angebote mit Status abgegeben, beauftragt oder verloren gehen sofort in die Preis-Historie ein. Abwahlen wirken nur im Moment (keine Hard Negatives, keine Kalibrierung, keine Overrides-Tabelle).
 - Backtest ohne Datenleck (`coordinator backtest`): je Position nur frühere Preise aus anderen Dokumenten. Grid-Search über b, τ und die Halbwertszeit (`--tune`), Ergebnis als Setting `price_params` (`--save`).
-- Der Aufgliederungsmodus folgt mit M6.
+- Aufgliederungsmodus: siehe „Materialanfragen und Preis-Cache“, Stand M5/M6.
 
 ---
 
@@ -365,6 +365,15 @@ task_dep(task_id, depends_on)        job_event(seq bigserial, job_id, ts, body j
    - Ohne IMAP lädt der Nutzer die Antwort manuell hoch.
 7. **Auswertung:** Pro Material wird automatisch der günstigste gültige Preis gewählt (überschreibbar). Er fließt direkt in den Aufgliederungsmodus der Preis-Engine.
 
+**Stand der Umsetzung (M5/M6, Dezember 2026).** Umgesetzt im Coordinator (`materials.rs`, `inquiries.rs`, `mail.rs`, `doc_text.rs`), in `crates/db` (Migration `0400_einkauf.sql`) und in der Desktop-App (Seiten „Preisanfragen“ und „Lieferanten“, Reiter „Material und Einkauf“ im Angebot). Vereinfachungen gegenüber dem Plan:
+- Extraktion: Warengruppe, Bezeichnung, Einheit, Menge je Einheit der Position und Verlust. Keine Attribute, keine Umrechnung über Dichte oder Stammdaten (das LLM liefert die Materialeinheit direkt), keine Normalisierung auf `material_items` und keine Review-Liste. Die Zeilen sind in der App frei bearbeitbar.
+- Lieferanten-Zuordnung nur über Warengruppen (ohne Region). Der Nutzer wählt die Lieferanten selbst; Lieferanten ohne Warengruppen gelten für alle.
+- Anfrage als Excel und Mailtext, kein PDF (typst). `auto_send` gibt es nicht (M7).
+- Rücklauf: IMAP-Abruf oder Upload. Gescannte PDF-Antworten ohne Textebene werden nicht per OCR gelesen; der Nutzer trägt die Preise dann von Hand ein. Keine Fracht- und Staffelpreise, nur Mindestmenge und Hinweis.
+- Auswertung: Die App zeigt je Material die bestätigten Preise (gültige zuerst, dann gleiche Einheit, dann günstigster); gewählt wird in der Aufgliederung. Ohne Wahl gibt es keinen automatischen Preis.
+- Aufgliederung: Lohn (Minuten · Mittellohn), Material, Gerät und Fremdleistung je Einheit, ein gemeinsamer Zuschlag (Firmendaten). Der EP lässt sich in die Position übernehmen; er ist kein Vorschlag der Preis-Engine.
+- GPU-Arbiter und Struktur-Fallback per LLM sind nicht Teil davon (der LLM-Server läuft ohnehin dauerhaft, OCR auf der CPU).
+
 ## Preisindizes
 
 - Quartalsjob über die GENESIS REST API (`genesisWS/rest/2020`, Token im Header). Fallback ist DBnomics (offen, ohne Auth).
@@ -437,8 +446,8 @@ Jeder Meilenstein ist für sich durchgängig nutzbar.
 | **M2** | PDF-Import mit Textebene: Regel-Parser, Live-Vorschau, Review-UI mit Bbox-Overlay. Golden-Corpus aus PDF+X83-Paaren. Tauri-Desktop-Hülle. PDF-Angebot (typst). | Digitale PDF-LVs, alle drei Ausgabeformate |
 | **M3** | Scan-OCR im GPU-Worker, VLM für Handschrift, **Backfill des Altbestands** mit Preis-Review-Queue (Ausschnitt + Wert, Bestätigung per Tastatur, sortiert nach Preiswirkung). Destatis-Index-Sync. | Historische Datenbasis steht |
 | **M4** | Preis-Engine im EP-Modus: Hybrid-Retrieval, Index, Mengeneffekt, Erklär-UI, Overrides, Backtest-Gate. Umgesetzt mit Vereinfachungen (siehe „Stand der Umsetzung“ unter B). | **Automatische Preisvorschläge** |
-| **M5** | LLM-Phase und GPU-Arbiter vollständig: Struktur-Fallback, Attribut-/Material-Extraktion, Lieferanten-Stammdaten, Anfrage-Dokumente (`documents_only`). | Materialbedarf und Anfragen aus dem LV |
-| **M6** | SMTP-Versand nach Freigabe, IMAP-Rücklauf, Angebots-Parsing, Preis-Cache mit Gültigkeit → **Aufgliederungsmodus**. | Geschlossener Anfrage-Kreislauf |
+| **M5** | LLM-Phase und GPU-Arbiter vollständig: Struktur-Fallback, Attribut-/Material-Extraktion, Lieferanten-Stammdaten, Anfrage-Dokumente (`documents_only`). Umgesetzt mit Vereinfachungen (siehe „Stand der Umsetzung“ unter „Materialanfragen und Preis-Cache“). | Materialbedarf und Anfragen aus dem LV |
+| **M6** | SMTP-Versand nach Freigabe, IMAP-Rücklauf, Angebots-Parsing, Preis-Cache mit Gültigkeit → **Aufgliederungsmodus**. Umgesetzt mit Vereinfachungen (ebenda). | Geschlossener Anfrage-Kreislauf |
 | **M7** | `auto_send` hinter Feature-Flag, Kalibrierung, Lernen aus Gewonnen/Verloren, Layout-Template-Cache, Feinschliff der Performance. | Vollautomatik |
 
 **Vom Nutzer benötigt (für M0):**

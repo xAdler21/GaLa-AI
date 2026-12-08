@@ -23,10 +23,12 @@ use crate::maintenance;
 use crate::public::{PLATFORM, render};
 use crate::server_update::{self, RequestError};
 use crate::state::AppState;
+use api_types::client::InquiryMode;
+
 use crate::templates::{
-    AuditView, ClaudeView, DashboardTemplate, IndexStatusTemplate, LoginTemplate, MaintenanceView,
-    PriceEngineView, ReleaseView, SettingsView, UpdateStatusTemplate, UpdateStatusView, UserView,
-    fmt_dt,
+    AuditView, ClaudeView, DashboardTemplate, IndexStatusTemplate, LoginTemplate, MailView,
+    MaintenanceView, PriceEngineView, ReleaseView, SettingsView, UpdateStatusTemplate,
+    UpdateStatusView, UserView, fmt_dt,
 };
 
 pub const COOKIE_NAME: &str = "gala_admin";
@@ -46,6 +48,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/admin/claude-access", post(set_claude_access))
         .route("/admin/settings", post(save_settings))
         .route("/admin/price-index", post(save_price_index))
+        .route("/admin/inquiry-mode", post(save_inquiry_mode))
+        .route("/admin/mail-test", post(send_test_mail))
         .route("/admin/update", post(start_update))
         .route("/admin/update/status", get(update_status))
         .route("/admin/index/status", get(index_status_fragment))
@@ -389,6 +393,7 @@ async fn build_dashboard(
         min_client_version: setting_text(state, KEY_MIN_CLIENT).await?,
     };
     let price_engine = price_engine_view(state).await?;
+    let mail = mail_view(state).await?;
     Ok(DashboardTemplate {
         username: admin.username.clone(),
         server_version: crate::config::server_version(),
@@ -408,6 +413,7 @@ async fn build_dashboard(
         index,
         settings,
         price_engine,
+        mail,
         releases: releases
             .into_iter()
             .map(|r| ReleaseView {
@@ -605,6 +611,112 @@ async fn save_settings(
             "Keine Änderung."
         },
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preisanfragen: Versandmodus, Mailstatus, Testmail
+// ---------------------------------------------------------------------------------------------
+
+async fn mail_view(state: &AppState) -> Result<MailView, db::SqlxError> {
+    let mode: InquiryMode =
+        db::settings::get_or_default(&state.db, crate::inquiries::MODE_KEY).await?;
+    let (imap, imap_invalid) = match state
+        .cfg
+        .imap_url
+        .as_deref()
+        .map(crate::mail::parse_imap_url)
+    {
+        Some(Ok(t)) => (Some(format!("{} / {}", t.host, t.mailbox)), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+    let status = state
+        .imap_status
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    Ok(MailView {
+        mode: mode.as_str().to_string(),
+        smtp_from: crate::mail::smtp_ready(&state.cfg)
+            .then(|| state.cfg.mail_from.clone())
+            .flatten(),
+        imap,
+        imap_invalid,
+        last_poll: status.as_ref().map(|(t, _)| fmt_dt(*t)),
+        last_error: status.and_then(|(_, e)| e),
+    })
+}
+
+#[derive(Deserialize)]
+struct InquiryModeForm {
+    mode: String,
+}
+
+async fn save_inquiry_mode(
+    State(state): State<AppState>,
+    admin: AdminSession,
+    Form(f): Form<InquiryModeForm>,
+) -> Response {
+    let Some(mode) = InquiryMode::parse(&f.mode) else {
+        return fail("anfragen", "Unbekannter Modus.");
+    };
+    let json = serde_json::Value::String(mode.as_str().into());
+    if let Err(e) = db::settings::set_raw(
+        &state.db,
+        crate::inquiries::MODE_KEY,
+        &json,
+        Some(&admin.username),
+    )
+    .await
+    {
+        return internal_error("Anfragemodus", e);
+    }
+    db::audit::record(
+        &state.db,
+        Some(admin.user_id),
+        "setting.set",
+        serde_json::json!({ "key": crate::inquiries::MODE_KEY, "value": mode.as_str() }),
+    )
+    .await;
+    ok(
+        "anfragen",
+        &format!("Modus „{}“ gespeichert.", mode.label()),
+    )
+}
+
+#[derive(Deserialize)]
+struct MailTestForm {
+    to: String,
+}
+
+async fn send_test_mail(
+    State(state): State<AppState>,
+    admin: AdminSession,
+    Form(f): Form<MailTestForm>,
+) -> Response {
+    let to = f.to.trim();
+    let result = crate::mail::send(
+        &state.cfg,
+        crate::mail::OutMail {
+            to,
+            subject: "GaLa-AI: Testmail",
+            body: "Diese Testmail kommt vom GaLa-AI-Server. Der Versand von Preisanfragen \
+                   funktioniert.\n",
+            attachment: None,
+        },
+    )
+    .await;
+    db::audit::record(
+        &state.db,
+        Some(admin.user_id),
+        "mail.test",
+        serde_json::json!({ "to": to, "ok": result.is_ok() }),
+    )
+    .await;
+    match result {
+        Ok(()) => ok("anfragen", &format!("Testmail an {to} verschickt.")),
+        Err(e) => fail("anfragen", &e),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

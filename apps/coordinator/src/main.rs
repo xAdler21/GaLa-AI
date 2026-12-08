@@ -8,6 +8,7 @@ mod chatbot;
 mod config;
 mod customers;
 mod dashboard;
+mod doc_text;
 mod ek;
 #[cfg(test)]
 mod erp_tests;
@@ -15,15 +16,19 @@ mod error;
 mod extract;
 mod files;
 mod index_status;
+mod inquiries;
 mod internal;
 mod lvs;
+mod mail;
 mod maintenance;
+mod materials;
 mod price_engine;
 mod projects;
 mod public;
 mod reminders;
 mod server_update;
 mod state;
+mod suppliers;
 mod templates;
 mod updates;
 
@@ -571,6 +576,23 @@ async fn serve(database_url: &str) -> anyhow::Result<()> {
             stop.clone(),
         ));
     }
+
+    // Einkauf: Materialbedarf und Antworten der Lieferanten auslesen, Postfach abrufen.
+    tokio::spawn(materials::run(
+        state.db.clone(),
+        cfg.llm_url.clone(),
+        state.chat_activity.clone(),
+        state.work.clone(),
+        stop.clone(),
+    ));
+    tokio::spawn(inquiries::run_parser(
+        state.db.clone(),
+        cfg.llm_url.clone(),
+        state.chat_activity.clone(),
+        state.work.clone(),
+        stop.clone(),
+    ));
+    tokio::spawn(mail::run_imap(state.clone(), stop.clone()));
 
     let public_listener = tokio::net::TcpListener::bind(cfg.bind)
         .await

@@ -646,6 +646,11 @@ pub struct Company {
     pub offer_intro: String,
     /// Schlusstext (Gruß, Hinweise).
     pub offer_closing: String,
+    /// Mittellohn in Euro je Stunde (Aufgliederung: Lohn = Minuten / 60 · Mittellohn).
+    pub mittellohn: Decimal,
+    /// Zuschlag auf Lohn, Material, Gerät und Fremdleistung in Prozent (Gemeinkosten, Wagnis
+    /// und Gewinn).
+    pub zuschlag_pct: Decimal,
 }
 
 impl Default for Company {
@@ -673,6 +678,8 @@ impl Default for Company {
             offer_closing: "Wir würden uns freuen, den Auftrag für Sie ausführen zu dürfen. \
                             Für Rückfragen stehen wir Ihnen gerne zur Verfügung."
                 .into(),
+            mittellohn: Decimal::ZERO,
+            zuschlag_pct: Decimal::ZERO,
         }
     }
 }
@@ -683,6 +690,437 @@ impl Default for Company {
 pub struct PriceSearch {
     pub refs: Vec<PriceRef>,
     pub ek: Vec<EkRef>,
+}
+
+// --- Einkauf: Lieferanten, Materialbedarf, Anfragen, Lieferantenpreise, Aufgliederung --------
+
+/// Warengruppen für Materialbedarf und Lieferanten: (Schlüssel, Anzeige).
+pub const MATERIAL_CATEGORIES: &[(&str, &str)] = &[
+    ("pflaster", "Pflaster und Platten"),
+    ("borde", "Bordsteine, Rinnen, Mauersteine"),
+    ("schuettgut", "Schotter, Kies, Sand, Splitt"),
+    ("boden", "Oberboden und Substrate"),
+    ("beton", "Beton, Mörtel, Zement"),
+    ("pflanzen", "Pflanzen und Saatgut"),
+    ("holz", "Holz, Zäune, Ausstattung"),
+    ("entwaesserung", "Entwässerung und Rohre"),
+    ("vlies", "Vlies, Folien, Geotextil"),
+    ("geraete", "Geräte- und Maschinenmiete"),
+    ("sonstiges", "Sonstiges"),
+];
+
+/// Anzeigename einer Warengruppe; unbekannte Schlüssel unverändert.
+pub fn category_label(key: &str) -> &str {
+    MATERIAL_CATEGORIES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(key, |(_, l)| l)
+}
+
+/// `GET /api/v1/suppliers`, `GET /api/v1/suppliers/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Supplier {
+    pub id: Uuid,
+    pub name: String,
+    pub contact: String,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub phone: String,
+    pub email: String,
+    /// Warengruppen (Schlüssel aus [`MATERIAL_CATEGORIES`]).
+    pub categories: Vec<String>,
+    pub notes: String,
+    pub archived: bool,
+    pub inquiry_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /api/v1/suppliers`, `PUT /api/v1/suppliers/{id}`. Löschen eines Lieferanten mit
+/// Anfragen → 409 `in_use`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SupplierInput {
+    pub name: String,
+    pub contact: String,
+    pub street: String,
+    pub zip: String,
+    pub city: String,
+    pub phone: String,
+    pub email: String,
+    pub categories: Vec<String>,
+    pub notes: String,
+    pub archived: bool,
+}
+
+string_enum! {
+    /// Herkunft einer Materialzeile.
+    MaterialSource {
+        #[default]
+        Manuell = "manuell" / "von Hand",
+        Llm = "llm" / "ausgelesen",
+    }
+}
+
+/// Material einer Position: `menge_je_einheit` Materialeinheiten je Einheit der Position,
+/// dazu `verlust_pct` Verschnitt/Verlust.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LvMaterial {
+    pub id: Uuid,
+    pub oz: String,
+    pub kategorie: String,
+    pub bezeichnung: String,
+    pub einheit: String,
+    pub menge_je_einheit: Decimal,
+    pub verlust_pct: Decimal,
+    /// Gewählter Einkaufspreis je Materialeinheit (Aufgliederung).
+    pub preis: Option<Decimal>,
+    /// Lieferantenpreis, aus dem `preis` stammt (`SupplierPrice::id`); `None`: von Hand.
+    pub preis_ref: Option<Uuid>,
+    pub source: MaterialSource,
+}
+
+impl LvMaterial {
+    /// Materialmenge je Einheit der Position mit Verlust.
+    pub fn menge_mit_verlust(&self) -> Decimal {
+        self.menge_je_einheit * (Decimal::ONE_HUNDRED + self.verlust_pct) / Decimal::ONE_HUNDRED
+    }
+
+    /// Materialkosten je Einheit der Position; `None` ohne Preis.
+    pub fn kosten(&self) -> Option<Decimal> {
+        self.preis.map(|p| self.menge_mit_verlust() * p)
+    }
+}
+
+/// `POST /api/v1/lvs/{id}/materials`, `PUT /api/v1/lvs/{id}/materials/{material_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LvMaterialInput {
+    pub oz: String,
+    pub kategorie: String,
+    pub bezeichnung: String,
+    pub einheit: String,
+    pub menge_je_einheit: Decimal,
+    #[serde(default)]
+    pub verlust_pct: Decimal,
+}
+
+string_enum! {
+    /// Stand einer Hintergrundarbeit (Material auslesen, Antwort auslesen).
+    JobState {
+        #[default]
+        Wartet = "wartet" / "wartet",
+        Laeuft = "laeuft" / "läuft",
+        Fertig = "fertig" / "fertig",
+        Fehler = "fehler" / "Fehler",
+    }
+}
+
+/// Auslesen des Materialbedarfs mit dem LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialJob {
+    pub state: JobState,
+    /// Bearbeitete und alle Positionen.
+    pub done: u32,
+    pub total: u32,
+    pub error: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Aufgliederung einer Position, Beträge je Einheit der Position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Breakdown {
+    pub oz: String,
+    /// Lohnminuten.
+    pub minuten: Decimal,
+    /// Gerät in Euro.
+    pub geraet: Decimal,
+    /// Fremdleistung (Nachunternehmer) in Euro.
+    pub fremd: Decimal,
+}
+
+/// Teile eines Einheitspreises aus der Aufgliederung, alle je Einheit der Position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BreakdownSum {
+    pub lohn: Decimal,
+    pub material: Decimal,
+    pub geraet: Decimal,
+    pub fremd: Decimal,
+    /// (Lohn + Material + Gerät + Fremd) · (1 + Zuschlag), auf Cent.
+    pub ep: Decimal,
+    /// Materialzeilen ohne Preis (zählen mit 0).
+    pub ohne_preis: u32,
+}
+
+/// EP aus der Aufgliederung: `(L + M + G + F) · (1 + Zuschlag)`, L = Minuten / 60 · Mittellohn,
+/// M = Σ Menge je Einheit · (1 + Verlust) · Preis. Gleiche Rechnung in App und Server.
+pub fn breakdown_sum(
+    b: &Breakdown,
+    materials: &[&LvMaterial],
+    mittellohn: Decimal,
+    zuschlag_pct: Decimal,
+) -> BreakdownSum {
+    let lohn = b.minuten * mittellohn / Decimal::from(60);
+    let material: Decimal = materials.iter().filter_map(|m| m.kosten()).sum();
+    let ohne_preis = materials.iter().filter(|m| m.preis.is_none()).count();
+    let netto = lohn + material + b.geraet + b.fremd;
+    let ep = (netto * (Decimal::ONE_HUNDRED + zuschlag_pct) / Decimal::ONE_HUNDRED)
+        .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    BreakdownSum {
+        lohn: lohn.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
+        material: material.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
+        geraet: b.geraet,
+        fremd: b.fremd,
+        ep,
+        ohne_preis: u32::try_from(ohne_preis).unwrap_or(u32::MAX),
+    }
+}
+
+/// Preis für eine Materialzeile in der Aufgliederung.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialPrice {
+    pub material_id: Uuid,
+    pub preis: Option<Decimal>,
+    #[serde(default)]
+    pub preis_ref: Option<Uuid>,
+}
+
+/// `PUT /api/v1/lvs/{id}/breakdown/{oz}`: Minuten, Gerät, Fremd und die Materialpreise der
+/// Position. Antwort: [`LvMaterials`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BreakdownInput {
+    pub minuten: Decimal,
+    pub geraet: Decimal,
+    pub fremd: Decimal,
+    #[serde(default)]
+    pub prices: Vec<MaterialPrice>,
+}
+
+/// `GET /api/v1/lvs/{id}/materials`: Materialbedarf, Stand des Auslesens, Aufgliederungen und
+/// passende bestätigte Lieferantenpreise je Materialzeile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LvMaterials {
+    pub materials: Vec<LvMaterial>,
+    pub job: Option<MaterialJob>,
+    pub breakdowns: Vec<Breakdown>,
+    /// Je Materialzeile die passenden Lieferantenpreise, günstigster gültiger zuerst.
+    pub prices: Vec<MaterialPriceHits>,
+    /// Bis dahin müssen Lieferantenpreise gelten: Abgabetermin (sonst heute) plus Bindefrist.
+    pub needed_until: NaiveDate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialPriceHits {
+    pub material_id: Uuid,
+    pub prices: Vec<SupplierPrice>,
+}
+
+string_enum! {
+    /// Stand einer Preisanfrage.
+    InquiryStatus {
+        #[default]
+        Entwurf = "entwurf" / "Entwurf",
+        Versendet = "versendet" / "Versendet",
+        Beantwortet = "beantwortet" / "Beantwortet",
+        Erledigt = "erledigt" / "Erledigt",
+    }
+}
+
+string_enum! {
+    /// Versand von Preisanfragen (Einstellung `inquiry_mode`).
+    InquiryMode {
+        /// Dokumente herunterladen, der Nutzer versendet selbst.
+        #[default]
+        DocumentsOnly = "documents_only" / "Nur Dokumente",
+        /// Mail-Entwurf in der App, Versand per Klick über SMTP.
+        ApproveThenSend = "approve_then_send" / "Versand nach Freigabe",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplierRef {
+    pub id: Uuid,
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LvRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// `GET /api/v1/inquiries`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inquiry {
+    pub id: Uuid,
+    /// ANF-JJJJ-NNNN, steht im Betreff jeder Mail.
+    pub nr: String,
+    pub lv: Option<LvRef>,
+    pub supplier: SupplierRef,
+    pub status: InquiryStatus,
+    pub reply_by: Option<NaiveDate>,
+    /// Preise benötigt gültig bis.
+    pub valid_until: Option<NaiveDate>,
+    pub message: String,
+    pub sent_at: Option<DateTime<Utc>>,
+    /// `mail` oder `selbst`.
+    pub sent_via: Option<String>,
+    pub sent_to: Option<String>,
+    pub item_count: u32,
+    pub reply_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryItem {
+    pub bezeichnung: String,
+    pub einheit: String,
+    pub menge: Decimal,
+}
+
+/// Eine Anfrage je Lieferant mit ihren Zeilen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryGroup {
+    pub supplier_id: Uuid,
+    pub items: Vec<InquiryItem>,
+}
+
+/// `POST /api/v1/inquiries` – legt je Gruppe eine Anfrage an (Status Entwurf).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryCreate {
+    pub lv_id: Option<Uuid>,
+    pub reply_by: Option<NaiveDate>,
+    pub valid_until: Option<NaiveDate>,
+    #[serde(default)]
+    pub message: String,
+    pub groups: Vec<InquiryGroup>,
+}
+
+/// `PUT /api/v1/inquiries/{id}`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryUpdate {
+    pub status: InquiryStatus,
+    pub reply_by: Option<NaiveDate>,
+    pub valid_until: Option<NaiveDate>,
+    pub message: String,
+}
+
+/// Anhang einer Antwort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyFile {
+    pub name: String,
+    /// Relativ zu `GALA_DATA_DIR`.
+    pub path: String,
+    pub size: u64,
+}
+
+/// Antwort eines Lieferanten (Mail oder Upload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryReply {
+    pub id: Uuid,
+    /// `mail` oder `upload`.
+    pub source: String,
+    pub from_addr: String,
+    pub subject: String,
+    pub received_at: DateTime<Utc>,
+    pub body: String,
+    pub files: Vec<ReplyFile>,
+    /// Auslesen der Preise.
+    pub parse_state: JobState,
+    pub parse_error: Option<String>,
+}
+
+/// `POST /api/v1/inquiries/{id}/replies` – Antwort von Hand: Datei (PDF, Excel, Text, Mail
+/// als .eml) und/oder Text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ReplyUpload {
+    pub file_name: Option<String>,
+    pub data_base64: Option<String>,
+    pub text: String,
+}
+
+/// Mail an den Lieferanten (Vorschau bzw. was verschickt wird).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InquiryMail {
+    pub mode: InquiryMode,
+    /// Versand per Klick möglich (Modus, SMTP eingerichtet, Lieferant mit E-Mail).
+    pub can_send: bool,
+    /// Grund, wenn nicht.
+    pub reason: Option<String>,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// `GET /api/v1/inquiries/{id}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InquiryDetail {
+    pub inquiry: Inquiry,
+    pub items: Vec<InquiryItem>,
+    pub replies: Vec<InquiryReply>,
+    /// Ausgelesene und erfasste Preise zu dieser Anfrage.
+    pub prices: Vec<SupplierPrice>,
+    pub mail: InquiryMail,
+}
+
+string_enum! {
+    SupplierPriceStatus {
+        /// Aus einer Antwort ausgelesen, noch nicht geprüft.
+        #[default]
+        Vorschlag = "vorschlag" / "Vorschlag",
+        Bestaetigt = "bestaetigt" / "Bestätigt",
+    }
+}
+
+/// Lieferantenpreis (Preis-Cache).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupplierPrice {
+    pub id: Uuid,
+    pub supplier: SupplierRef,
+    pub inquiry_id: Option<Uuid>,
+    pub inquiry_nr: Option<String>,
+    pub bezeichnung: String,
+    pub einheit: String,
+    /// Netto je Einheit.
+    pub ep: Decimal,
+    pub mindestmenge: Option<Decimal>,
+    pub gueltig_bis: Option<NaiveDate>,
+    pub hinweis: String,
+    pub status: SupplierPriceStatus,
+    pub created_at: DateTime<Utc>,
+    /// Ähnlichkeit zum Suchtext bzw. zur Materialbezeichnung (0–1).
+    #[serde(default)]
+    pub similarity: f32,
+}
+
+/// `POST /api/v1/supplier-prices` (bestätigt), `PUT /api/v1/supplier-prices/{id}` (ändern und
+/// bestätigen).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplierPriceInput {
+    pub supplier_id: Uuid,
+    #[serde(default)]
+    pub inquiry_id: Option<Uuid>,
+    pub bezeichnung: String,
+    #[serde(default)]
+    pub einheit: String,
+    pub ep: Decimal,
+    #[serde(default)]
+    pub mindestmenge: Option<Decimal>,
+    #[serde(default)]
+    pub gueltig_bis: Option<NaiveDate>,
+    #[serde(default)]
+    pub hinweis: String,
+}
+
+/// Datei-Antwort (Excel der Anfrage), Base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDownload {
+    pub file_name: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

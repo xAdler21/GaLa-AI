@@ -23,6 +23,7 @@
     <link data-trunk rel="css" href="styles/prices.css" />
     <link data-trunk rel="css" href="styles/settings.css" />
     <link data-trunk rel="css" href="styles/chat.css" />
+    <link data-trunk rel="css" href="styles/einkauf.css" />
     <script>
       (() => {
         if (window.__TAURI__) return;
@@ -100,6 +101,14 @@
           lv_set_prices: ({ id, revision, prices }) => http("PUT", `/lvs/${id}/prices`, { revision, prices }),
           lv_suggestions: ({ id }) => http("GET", `/lvs/${id}/suggestions`),
           lv_delete: ({ id }) => http("DELETE", `/lvs/${id}`),
+          download_file: async ({ path }) => {
+            const r = await http("GET", path);
+            const a = document.createElement("a");
+            a.href = "data:application/octet-stream;base64," + r.data_base64;
+            a.download = r.file_name;
+            a.click();
+            return r.file_name;
+          },
           lv_export: async ({ id, format }) => {
             const r = await http("GET", `/lvs/${id}/export/${format}`);
             const a = document.createElement("a");

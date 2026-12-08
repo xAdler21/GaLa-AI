@@ -167,6 +167,20 @@ Danach Anmeldung im Admin-Panel unter `https://gala-coordinator/admin`. Ohne DNS
    ```
 3. Auf der Startseite `https://gala-coordinator/` lassen sich Installer und CA-Zertifikat herunterladen. Das CA-Zertifikat (`ca.crt`) muss auf den Windows-Clients in „Vertrauenswürdige Stammzertifizierungsstellen“ installiert werden, sonst vertraut die App dem Server nicht.
 
+### 2.8 Preisanfragen per Mail (optional)
+Ohne Einrichtung erstellt die App Excel und Mailtext; versendet wird von Hand, Antworten werden in der App hochgeladen. Für Versand und automatischen Rücklauf in `/etc/gala/coordinator.env` setzen (Formate stehen in `coordinator.env.example`):
+```sh
+GALA_SMTP_URL=smtps://anfragen%40firma.de:PASSWORT@mail.firma.de:465
+GALA_MAIL_FROM=anfragen@firma.de
+GALA_IMAP_URL=imaps://anfragen%40firma.de:PASSWORT@mail.firma.de:993/INBOX
+#GALA_IMAP_POLL_S=300
+```
+- Sonderzeichen in Benutzer und Passwort %-kodieren (`@` = `%40`, `:` = `%3A`, `/` = `%2F`, `%` = `%25`).
+- Danach `sudo /opt/gala/deploy/common/dc.sh coordinator up -d` (oder ein Server-Update), damit der Container die Werte übernimmt.
+- Im Admin-Panel unter „Preisanfragen“ den Modus „Versand nach Freigabe“ wählen und eine Testmail schicken. Dort stehen auch der letzte IMAP-Abruf und ein etwaiger Fehler.
+- Der Abruf liest nur ungelesene Mails mit `ANF-` im Betreff. Mails ohne passende Anfrage bleiben ungelesen; zugeordnete werden als gelesen markiert. Ein eigenes Postfach (oder ein eigener Ordner per Filterregel) für Anfragen ist am übersichtlichsten.
+- Preise aus Antworten liest das LLM auf gala-llm. Ist es nicht erreichbar, steht das an der Antwort; „Neu auslesen“ versucht es erneut.
+
 ## 3. Admin-Panel: Schalter im Hintergrund
 
 | Schalter | Gespeichert in | Wirkung |
@@ -174,6 +188,7 @@ Danach Anmeldung im Admin-Panel unter `https://gala-coordinator/admin`. Ohne DNS
 | Wartungsmodus | `setting.maintenance` | Desktop-API antwortet außer `health`, `auth/*`, `updates/*` mit 503 `maintenance`. |
 | Claude-Zugang | `setting.claude_access` | Nur `GET /internal/claude-access` liefert den Wert; die VMs fragen ihn ab (Abschnitt 4). |
 | Server-Update | Datei `update-request.json` | Löst `gala-update.path` aus (Abschnitt 5). |
+| Preisanfragen | `setting.inquiry_mode` | „Nur Dokumente“ (Standard) oder „Versand nach Freigabe“ (Abschnitt 2.8). |
 
 **Dokumenten-Index.** Der Abschnitt zeigt, ob die Verarbeitung läuft (aktualisiert sich alle 15 Sekunden):
 - **Worker:** Jeder Worker schreibt alle 30 Sekunden ein Lebenszeichen in die Tabelle `worker_status` (Name, Rolle, OCR-Gerät, Commit des Images). Nach 90 Sekunden ohne Meldung steht dort „keine Meldung“. „OCR-Gerät“ ist das Gerät, auf dem die Texterkennung läuft (im Betrieb immer `cpu`).

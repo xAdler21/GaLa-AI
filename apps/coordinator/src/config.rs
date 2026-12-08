@@ -34,6 +34,17 @@ pub struct Config {
     /// Proxys, deren `X-Forwarded-For` zählt (`GALA_TRUSTED_PROXIES`, CIDR-Liste, durch Komma
     /// oder Leerzeichen getrennt). Leer: Loopback und private Netze.
     pub trusted_proxies: Vec<Cidr>,
+    /// Postausgang für Preisanfragen (`GALA_SMTP_URL`), z. B.
+    /// `smtps://benutzer:passwort@mail.example.de:465`; `None`: kein Versand aus der App.
+    pub smtp_url: Option<String>,
+    /// Absender der Anfragen (`GALA_MAIL_FROM`), z. B. `Firma <einkauf@firma.de>`. Antworten
+    /// kommen an diese Adresse, sie gehört zum IMAP-Postfach.
+    pub mail_from: Option<String>,
+    /// Postfach für Antworten (`GALA_IMAP_URL`), z. B.
+    /// `imaps://benutzer:passwort@mail.example.de:993/INBOX`; `None`: Antworten nur von Hand.
+    pub imap_url: Option<String>,
+    /// Abstand der Postfach-Abfragen (`GALA_IMAP_POLL_S`, Standard 300 s).
+    pub imap_poll: std::time::Duration,
 }
 
 impl Config {
@@ -88,6 +99,19 @@ impl Config {
                     Cidr::parse(s).with_context(|| format!("GALA_TRUSTED_PROXIES ungültig: {s}"))
                 })
                 .collect::<anyhow::Result<_>>()?,
+            smtp_url: nonempty("GALA_SMTP_URL"),
+            mail_from: nonempty("GALA_MAIL_FROM"),
+            imap_url: nonempty("GALA_IMAP_URL"),
+            imap_poll: std::time::Duration::from_secs(match nonempty("GALA_IMAP_POLL_S") {
+                None => 300,
+                Some(v) => v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| (30..=86_400).contains(s))
+                    .with_context(|| {
+                        format!("GALA_IMAP_POLL_S ungültig (30–86400 Sekunden): {v}")
+                    })?,
+            }),
             cookie_secure: match nonempty("GALA_COOKIE_SECURE") {
                 None => true,
                 Some(v) => !matches!(
@@ -127,6 +151,10 @@ impl Config {
             rerank_url: None,
             embed_cache_dir: None,
             trusted_proxies: Vec::new(),
+            smtp_url: None,
+            mail_from: None,
+            imap_url: None,
+            imap_poll: std::time::Duration::from_secs(300),
         }
     }
 }

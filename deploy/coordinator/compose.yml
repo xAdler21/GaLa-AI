@@ -62,6 +62,11 @@ services:
       GALA_PUBLIC_URL: ${GALA_PUBLIC_URL:-https://gala-coordinator}
       GALA_STATE_DIR: /var/lib/gala/state
       GALA_INTERNAL_TOKEN: ${GALA_INTERNAL_TOKEN:?GALA_INTERNAL_TOKEN in /etc/gala/coordinator.env setzen}
+      # Preisanfragen per Mail (leer = aus), siehe docs/BETRIEB.md
+      GALA_SMTP_URL: ${GALA_SMTP_URL:-}
+      GALA_MAIL_FROM: ${GALA_MAIL_FROM:-}
+      GALA_IMAP_URL: ${GALA_IMAP_URL:-}
+      GALA_IMAP_POLL_S: ${GALA_IMAP_POLL_S:-}
     volumes:
       - /srv/gala/data:/srv/gala/data
       - /var/lib/gala/state:/var/lib/gala/state
