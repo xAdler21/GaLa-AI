@@ -1,1 +1,103 @@
-/* Seite print: nur Ergänzungen zum Designsystem in styles.css. */
+/* Seite print: Angebotsschreiben als A4-Blatt. Nur Ergänzungen zum Designsystem in styles.css. */
+
+/* --- Werkzeugleiste (nicht gedruckt) --------------------------------------------------- */
+
+.print-bar { max-width: 210mm; margin: 0 auto 1rem; }
+.print-options { gap: 1.25rem; padding: .55rem .8rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.print-options .check { margin-bottom: 0; }
+.print-hints .msg { display: flex; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+.print-hints .msg .link { color: inherit; text-decoration: underline; }
+
+/* --- Blatt ------------------------------------------------------------------------------ */
+
+/* Papier: auch im Dunkelmodus hell, daher gelten im Blatt die hellen Werte der Variablen. */
+.print-sheet {
+  --surface: #ffffff; --surface-2: #f7f8f6; --surface-3: #eceee9;
+  --border: #e1e4dd; --border-strong: #c9cec5;
+  --text: #18221c; --text-2: #5b665f; --text-3: #8a948d;
+  --accent: #2c7a52;
+  color-scheme: light;
+  background: var(--surface); color: var(--text);
+  width: 210mm; max-width: 100%; min-height: 297mm; margin: 0 auto;
+  /* Wie die Druckränder in `page_css`, damit Bildschirm und Druck gleich umbrechen. */
+  padding: 15mm 15mm 24mm 20mm;
+  border: 1px solid var(--border); box-shadow: var(--shadow);
+  font-size: 10pt; line-height: 1.4;
+}
+.print-sheet p { margin: 0 0 2.5mm; }
+
+/* Briefkopf: 30 mm hoch, damit das Anschriftfeld bei 45 mm beginnt (DIN 5008, Form B). */
+.print-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; height: 30mm; }
+.print-company { font-size: 16pt; font-weight: 700; color: var(--accent); letter-spacing: -0.01em; line-height: 1.2; }
+.print-company-lines { text-align: right; font-size: 8.5pt; color: var(--text-2); line-height: 1.5; }
+
+.print-address-row { display: flex; justify-content: space-between; gap: 10mm; min-height: 45mm; }
+.print-address { width: 85mm; flex: none; }
+.print-sender {
+  font-size: 7pt; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  border-bottom: .5pt solid var(--text-3); padding-bottom: .5mm; margin-bottom: 3mm;
+}
+.print-recipient { line-height: 1.35; }
+.print-info { display: grid; grid-template-columns: max-content auto; gap: .8mm 5mm; margin: 0; font-size: 9pt; align-self: flex-start; }
+.print-info dt { color: var(--text-2); }
+.print-info dd { margin: 0; font-variant-numeric: tabular-nums; }
+.print-pending { color: var(--text-3); font-style: italic; }
+
+.print-subject { font-size: 13pt; font-weight: 700; margin: 4mm 0 1mm; }
+.print-sheet .print-sub { margin: 0; font-weight: 600; }
+.print-sheet .print-salutation { margin-top: 6mm; }
+.print-text, .print-closing p { white-space: pre-line; }
+
+/* --- Positionen ------------------------------------------------------------------------- */
+
+.print-table { width: 100%; border-collapse: collapse; margin: 5mm 0 2mm; font-size: 9.5pt; }
+.print-table th {
+  text-align: left; font-size: 8pt; font-weight: 650; color: var(--text-2);
+  padding: 1.2mm 1.5mm; border-bottom: 1pt solid var(--text);
+}
+.print-table th.num { text-align: right; }
+.print-table td { padding: 1.2mm 1.5mm; vertical-align: top; border-bottom: .5pt solid var(--border); }
+.print-table .print-oz { width: 1%; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 0; }
+.print-table td:nth-child(4) { white-space: nowrap; }
+.print-table td:last-child, .print-table th:last-child { padding-right: 0; }
+.print-title td { font-weight: 650; padding-top: 3.5mm; border-bottom: .5pt solid var(--border-strong); }
+.print-title.d0 td { font-size: 10.5pt; }
+.print-title.d2 td { font-weight: 600; font-style: italic; }
+.print-sum td { font-weight: 600; border-bottom: 0; padding-bottom: 3mm; }
+.print-sum td:last-child { border-top: .75pt solid var(--text); }
+.print-kurz { font-weight: 550; }
+.print-art { font-size: 8pt; font-style: italic; color: var(--text-2); }
+.print-lang { white-space: pre-line; font-size: 8.5pt; color: var(--text-2); margin-top: 1mm; }
+.print-excluded td { color: var(--text-2); }
+.print-empty { text-align: center; color: var(--text-3); padding: 6mm 0 !important; }
+.print-legend { font-size: 8pt; color: var(--text-2); }
+
+/* --- Summen, Schluss, Fußzeile ------------------------------------------------------------- */
+
+.print-totals { width: 95mm; margin: 5mm 0 0 auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.print-totals td { padding: 1mm 0; }
+.print-totals td.num { padding-left: 6mm; }
+.print-subtotal td { border-top: .5pt solid var(--border-strong); }
+.print-grand td { font-weight: 700; font-size: 11pt; border-top: 1pt solid var(--text); border-bottom: 2.5pt double var(--text); padding: 1.5mm 0; }
+
+.print-closing { margin-top: 8mm; }
+.print-sheet .print-regards { margin-top: 6mm; }
+.print-sheet .print-signer { margin-top: 12mm; font-weight: 600; }
+
+/* Am Bildschirm am Ende des Blatts; im Druck stehen die Angaben in der Fußzeile jeder Seite. */
+.print-foot { margin-top: 12mm; padding-top: 2.5mm; border-top: .5pt solid var(--border-strong); font-size: 7.5pt; color: var(--text-2); }
+
+/* --- Druck ------------------------------------------------------------------------------- */
+
+@media print {
+  .print-page { padding: 0; max-width: none; }
+  .print-sheet {
+    --text: #000; --text-2: #333; --text-3: #555; --border: #bbb; --border-strong: #888;
+    width: auto; max-width: none; min-height: 0; margin: 0; padding: 0; border: 0; box-shadow: none;
+  }
+  .print-foot { display: none; }
+  .print-table thead { display: table-header-group; }
+  .print-table tr { break-inside: avoid; }
+  .print-title { break-after: avoid; }
+  .print-totals, .print-closing { break-inside: avoid; }
+}

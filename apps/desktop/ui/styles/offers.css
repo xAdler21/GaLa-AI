@@ -1,1 +1,47 @@
 /* Seite offers: nur Ergänzungen zum Designsystem in styles.css. */
+
+.offers-toolbar .search { min-width: 240px; flex: 1 1 240px; max-width: 420px; }
+.offers-sort {
+  border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface);
+  color: var(--text); padding: .35rem .6rem; font: inherit; font-size: .88rem;
+}
+.offers-sort:focus-visible { outline: none; box-shadow: var(--focus); }
+
+.offers-table .offers-name { max-width: 340px; }
+.offers-table .offers-project { max-width: 260px; }
+.offers-table tbody tr.click:focus-visible { outline: none; background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.offers-table tfoot td { background: var(--surface-2); border-top: 1px solid var(--border); font-weight: 600; }
+.offers-foot { display: flex; justify-content: flex-end; color: var(--text-2); }
+.offers-more td { text-align: center; }
+.offers-del:hover { color: var(--danger); }
+
+.offers-pricing { display: flex; align-items: center; gap: .5rem; min-width: 110px; }
+.offers-pricing .meter { flex: 1; }
+.offers-pricing.done .meter > div { background: var(--ok); }
+
+/* Ziehen und Ablegen auf die ganze Seite */
+.offers-drop {
+  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--bg) 70%, transparent); pointer-events: none;
+}
+.offers-drop-box {
+  display: flex; flex-direction: column; align-items: center; gap: .5rem;
+  padding: 2rem 3rem; border: 2px dashed var(--accent); border-radius: var(--radius-lg);
+  background: var(--surface); color: var(--accent); font-weight: 600; box-shadow: var(--shadow-lg);
+}
+
+/* Import-Dialog */
+.offers-dropzone {
+  display: flex; flex-direction: column; align-items: center; gap: .45rem; text-align: center;
+  padding: 1.4rem 1rem; border: 2px dashed var(--border-strong); border-radius: var(--radius-lg);
+  background: var(--surface-2); color: var(--text-2); margin-bottom: .9rem;
+}
+.offers-dropzone.over, .offers-file.over { border-color: var(--accent); background: var(--accent-soft); }
+.offers-file {
+  display: flex; align-items: center; gap: .7rem; padding: .7rem .9rem; margin-bottom: .9rem;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+}
+.offers-hint { color: var(--warn); }
+.offers-err-detail { margin-top: .3rem; font-size: .85rem; color: var(--text-2); white-space: pre-line; }
+.offers-warnings { margin: .4rem 0 0 1.1rem; padding: 0; color: var(--text-2); font-size: .88rem; }
+.offers-warnings li { margin: .15rem 0; }

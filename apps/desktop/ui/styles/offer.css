@@ -1,1 +1,75 @@
-/* Seite offer: nur Ergänzungen zum Designsystem in styles.css. */
+/* Seite offer (Angebotsbearbeitung): nur Ergänzungen zum Designsystem in styles.css. */
+
+.offer .page-title h1 { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.offer-del:hover { color: var(--danger); }
+
+.offer-info { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 1rem; margin-bottom: 1rem; }
+.offer-meta-row { display: flex; gap: 2rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.offer-sum { display: grid; grid-template-columns: 1fr auto; gap: .25rem 1rem; margin: 0 0 .7rem; font-variant-numeric: tabular-nums; }
+.offer-sum dt { color: var(--text-2); }
+.offer-sum dd { margin: 0; text-align: right; }
+.offer-gross { font-size: 1.15rem; }
+@media (max-width: 900px) { .offer-info { grid-template-columns: 1fr; } }
+
+.offer-warnings { display: block; }
+.offer-warnings summary { cursor: pointer; font-weight: 600; }
+.offer-warnings ul { margin: .4rem 0 0 1.1rem; padding: 0; }
+.offer-missing { flex-basis: 100%; }
+
+.offer-toolbar .search { min-width: 240px; flex: 1 1 240px; max-width: 420px; }
+.offer-sort {
+  border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface);
+  color: var(--text); padding: .35rem .6rem; font: inherit; font-size: .88rem;
+}
+.offer-sort:focus-visible { outline: none; box-shadow: var(--focus); }
+
+/* LV-Tabelle */
+.offer-wrap { max-height: calc(100vh - 220px); }
+.offer-lv td { vertical-align: top; }
+.offer-lv td.mono { white-space: nowrap; font-size: .82rem; color: var(--text-2); }
+.offer-title td { background: var(--surface-2); font-weight: 650; }
+.offer-title.d0 td { background: var(--surface-3); }
+.offer-title.d1 td:nth-child(2) { padding-left: 1.4rem; }
+.offer-title.d2 td:nth-child(2), .offer-title.d3 td:nth-child(2) { padding-left: 2.2rem; font-weight: 600; }
+.offer-text { cursor: pointer; max-width: 640px; }
+.offer-kt { font-weight: 560; }
+.offer-lt-preview {
+  font-size: .8rem; color: var(--text-3); overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 1; -webkit-box-orient: vertical;
+}
+.offer-pos.open td { background: var(--accent-soft); }
+input.offer-ep {
+  width: 7.5rem; min-height: 0; text-align: right; font: inherit; font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-strong); border-radius: 6px; padding: .25rem .45rem;
+  background: var(--surface); color: var(--text);
+}
+input.offer-ep:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
+input.offer-ep.err { border-color: var(--danger); background: var(--danger-soft); }
+.offer-pos.priced .offer-ep { border-color: var(--border); }
+.offer-gp { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.offer-hist { white-space: nowrap; }
+.offer-hist-btn {
+  border: 1px dashed var(--border-strong); background: none; color: var(--text-2); border-radius: 6px;
+  padding: .15rem .45rem; font: inherit; font-size: .82rem; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.offer-hist-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+.offer-detail td { background: var(--surface-2); }
+.offer-lt-full { white-space: pre-line; font-size: .88rem; color: var(--text-2); margin: .2rem 0 .8rem; max-width: 900px; }
+.offer-hist-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .6rem 0 .3rem; }
+/* Breite 0 + min-width 100 %: die Detailzeile verbreitert die Spalten der LV-Tabelle nicht. */
+.offer-detail-box { width: 0; min-width: 100%; overflow-x: auto; }
+.offer-hist-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-bottom: .4rem; }
+/* Die innere Tabelle steht in table.data: dessen Regeln für th/td (sticky, nowrap) zurücksetzen. */
+table.data .offer-hist-table th {
+  position: static; background: none; white-space: normal; text-align: left; font-size: .72rem;
+  letter-spacing: .03em; color: var(--text-3); padding: .25rem .4rem; border-bottom: 1px solid var(--border);
+}
+table.data .offer-hist-table th.num, table.data .offer-hist-table td.num { text-align: right; }
+table.data .offer-hist-table td { padding: .3rem .4rem; border-bottom: 1px solid var(--border); max-width: 320px; vertical-align: top; }
+table.data .offer-hist-table td.num { white-space: nowrap; }
+.offer-markup { margin-left: auto; font-size: .85rem; color: var(--text-2); }
+.offer-markup input {
+  width: 3.5rem; text-align: right; font: inherit; border: 1px solid var(--border-strong);
+  border-radius: 6px; padding: .1rem .3rem; background: var(--surface); color: var(--text);
+}

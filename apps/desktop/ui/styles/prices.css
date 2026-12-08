@@ -1,1 +1,49 @@
 /* Seite prices: nur Ergänzungen zum Designsystem in styles.css. */
+
+.prices-search { margin-bottom: 1rem; padding: 0 .8rem; box-shadow: var(--shadow-sm); color: var(--text-3); }
+.prices-search input { min-height: 46px; font-size: 1.05rem; }
+
+/* Alte Treffer bleiben stehen, solange die neue Suche läuft. */
+.prices-body { transition: opacity .15s; }
+.prices-body.prices-stale { opacity: .55; }
+
+.prices-recent { display: flex; align-items: center; justify-content: center; gap: .6rem; flex-wrap: wrap; padding: 0 1rem 1.4rem; }
+
+/* Kennzahlen je Einheit; Klick filtert. */
+.prices-units { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .75rem; margin-bottom: 1rem; }
+.prices-unit {
+  display: flex; flex-direction: column; gap: .3rem; text-align: left; cursor: pointer;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm);
+  padding: .7rem .9rem; transition: border-color .12s, background .12s;
+}
+.prices-unit:hover { border-color: var(--accent); }
+.prices-unit.active { border-color: var(--accent); background: var(--accent-soft); }
+.prices-unit-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.prices-unit-name { font-weight: 680; }
+.prices-unit-row { display: grid; grid-template-columns: 4rem auto minmax(0, 1fr); align-items: baseline; gap: .5rem; font-variant-numeric: tabular-nums; }
+.prices-unit-kind { font-size: .72rem; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--text-3); }
+.prices-unit-median { font-size: 1.05rem; font-weight: 680; white-space: nowrap; }
+.prices-unit-range { font-size: .8rem; color: var(--text-2); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prices-unit.active .prices-unit-median { color: var(--accent); }
+
+.prices-section { margin-bottom: 1rem; overflow: hidden; }
+.prices-section .card-head { flex-wrap: wrap; }
+.prices-none { margin: 0; padding: 1rem 1.1rem; }
+.prices-limit { margin: 0; padding: .55rem 1.1rem; border-top: 1px solid var(--border); background: var(--surface-2); }
+
+.prices-table td { padding-top: .45rem; padding-bottom: .45rem; }
+.prices-table .prices-text { min-width: 240px; }
+.prices-table .prices-src { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* EP als Knopf: Klick oder Enter kopiert, ↑/↓ wandern durch die Preise. */
+.prices-ep {
+  background: none; border: 1px solid transparent; border-radius: 6px; cursor: copy;
+  padding: .1rem .45rem; margin-right: -.45rem;
+  color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.prices-ep:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.prices-ep:focus-visible { background: var(--accent-soft); color: var(--accent); border-radius: 6px; }
+
+.prices-sim { display: flex; align-items: center; gap: .45rem; min-width: 110px; }
+.prices-sim .meter { flex: 1; }

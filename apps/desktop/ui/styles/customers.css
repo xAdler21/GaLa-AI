@@ -1,1 +1,80 @@
 /* Seite customers: nur Ergänzungen zum Designsystem in styles.css. */
+
+/* --- Liste ------------------------------------------------------------------------------ */
+
+.cust-toolbar .search { flex: 0 1 380px; }
+.cust-toolbar .check { margin-bottom: 0; }
+
+/* Sortierknopf im Spaltenkopf: per Tastatur erreichbar, sieht aus wie der Kopf selbst. */
+.cust-th-btn {
+  display: inline-flex; align-items: center; gap: .3rem;
+  background: none; border: 0; padding: 0; cursor: pointer;
+  color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit;
+}
+.cust-sort { display: inline-flex; opacity: 0; transition: opacity .12s, transform .12s; }
+.cust-th-btn:hover .cust-sort, .cust-th-btn:focus-visible .cust-sort { opacity: .45; }
+.cust-sort.active { opacity: 1 !important; color: var(--accent); }
+.cust-sort.active.asc { transform: rotate(180deg); }
+
+.cust-rows tbody tr:focus-visible { outline: none; box-shadow: none; }
+.cust-rows tbody tr:focus-visible td { background: var(--accent-soft); }
+.cust-rows tbody tr:focus-visible td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.cust-rows tr.cust-archived .cell-title, .cust-rows tr.cust-archived td { color: var(--text-2); }
+
+.cust-limit { margin: .6rem .25rem 0; }
+
+/* --- Detail ----------------------------------------------------------------------------- */
+
+.cust-title-row { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.cust-title-row h1 { overflow-wrap: anywhere; }
+
+.cust-detail {
+  display: grid; gap: 1rem; align-items: start;
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+}
+.cust-col { gap: 1rem; min-width: 0; }
+.cust-card { overflow: hidden; }
+@media (max-width: 1000px) {
+  .cust-detail { grid-template-columns: minmax(0, 1fr); }
+}
+
+.cust-contact { display: flex; flex-direction: column; gap: .1rem; padding: .5rem .6rem; }
+.cust-contact-row { display: flex; align-items: flex-start; gap: .7rem; padding: .45rem .5rem; border-radius: var(--radius); }
+.cust-contact-row:hover { background: var(--surface-2); }
+.cust-contact-icon {
+  width: 30px; height: 30px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent-soft); color: var(--accent);
+}
+.cust-contact-label { font-size: .75rem; font-weight: 600; color: var(--text-3); }
+.cust-contact-value { white-space: pre-line; overflow-wrap: anywhere; }
+/* Kopieren erst bei Bedarf zeigen; per Tastatur sichtbar, auf Touch immer. */
+.cust-copy { opacity: 0; transition: opacity .12s; }
+.cust-contact-row:hover .cust-copy, .cust-copy:focus-visible { opacity: 1; }
+@media (hover: none) { .cust-copy { opacity: 1; } }
+
+.cust-none { margin: 0; }
+.cust-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.cust-rems { list-style: none; margin: 0; padding: 0; }
+.cust-rem { display: flex; align-items: center; gap: .7rem; padding: .55rem 0; border-bottom: 1px solid var(--border); }
+.cust-rem:last-child { border-bottom: 0; }
+.cust-rem-title { font-weight: 560; overflow-wrap: anywhere; }
+.cust-rem.done .cust-rem-title { text-decoration: line-through; color: var(--text-3); font-weight: 500; }
+.cust-check {
+  width: 20px; height: 20px; border-radius: 50%; flex: none; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px solid var(--border-strong); background: var(--surface); color: var(--accent-text);
+  cursor: pointer; transition: background .12s, border-color .12s;
+}
+.cust-check:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+.cust-check.checked { background: var(--accent); border-color: var(--accent); }
+.cust-check.checked:hover:not(:disabled) { background: var(--accent-2); }
+.cust-check:disabled { opacity: .5; cursor: progress; }
+.cust-done-toggle { margin-top: .6rem; }
+
+.cust-back { margin-top: .9rem; }
+
+/* --- Dialog ----------------------------------------------------------------------------- */
+
+.cust-zipcity { display: grid; grid-template-columns: minmax(90px, 1fr) 3fr; gap: 0 1rem; }

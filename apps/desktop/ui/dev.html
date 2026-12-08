@@ -1,0 +1,124 @@
+<!doctype html>
+<!--
+  Nur für die Entwicklung: die Oberfläche im Browser an einem lokalen Coordinator, ohne Tauri.
+  Die CSS-Zeilen wie in index.html halten. Start:
+    trunk serve dev.html --dist dist-dev --proxy-backend http://127.0.0.1:8080/api/v1
+  Das Skript unten ersetzt die Tauri-Commands durch HTTP-Aufrufe an /api/v1 (Token im
+  Browser-Speicher). In der App gibt es window.__TAURI__ schon; dort wird diese Datei nie gebaut.
+-->
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>GaLa-AI (Entwicklung)</title>
+    <link data-trunk rel="css" href="styles.css" />
+    <link data-trunk rel="css" href="styles/dashboard.css" />
+    <link data-trunk rel="css" href="styles/customers.css" />
+    <link data-trunk rel="css" href="styles/projects.css" />
+    <link data-trunk rel="css" href="styles/offers.css" />
+    <link data-trunk rel="css" href="styles/offer.css" />
+    <link data-trunk rel="css" href="styles/print.css" />
+    <link data-trunk rel="css" href="styles/reminders.css" />
+    <link data-trunk rel="css" href="styles/prices.css" />
+    <link data-trunk rel="css" href="styles/settings.css" />
+    <link data-trunk rel="css" href="styles/chat.css" />
+    <script>
+      (() => {
+        if (window.__TAURI__) return;
+        const TOKEN = "gala.dev.token";
+        const token = () => localStorage.getItem(TOKEN);
+        const fail = (code, message) => {
+          throw { code, message };
+        };
+        // Wie net::authed im Rust-Teil: Fehler als ApiError, 204 als null.
+        async function http(method, path, body, auth = true) {
+          const headers = { "Content-Type": "application/json" };
+          if (auth && token()) headers.Authorization = "Bearer " + token();
+          let r;
+          try {
+            r = await fetch("/api/v1" + path, {
+              method,
+              headers,
+              body: body == null ? undefined : JSON.stringify(body),
+            });
+          } catch (e) {
+            fail("network", "Server nicht erreichbar: " + e);
+          }
+          if (r.status === 204) return null;
+          const text = await r.text();
+          let data = null;
+          try {
+            data = text ? JSON.parse(text) : null;
+          } catch {}
+          if (!r.ok) {
+            if (data && data.code) throw data;
+            fail("http_" + r.status, text || r.statusText);
+          }
+          return data;
+        }
+        const b64 = (bytes) => {
+          const a = new Uint8Array(bytes);
+          let s = "";
+          for (let i = 0; i < a.length; i += 0x8000) {
+            s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000));
+          }
+          return btoa(s);
+        };
+        const cmds = {
+          app_info: async () => ({ version: "0.0.0-dev", server_url: location.origin, has_token: !!token() }),
+          test_connection: () => http("GET", "/health", null, false),
+          save_server_url: async ({ url }) => url,
+          install_server_ca: async () => null,
+          health: () => http("GET", "/health", null, false),
+          login: async ({ username, password }) => {
+            const body = { username: username.trim(), password, device_name: "Browser (Entwicklung)" };
+            const r = await http("POST", "/auth/login", body, false).catch((e) => {
+              if (e.code === "unauthorized") e.message = "Benutzername oder Passwort ist falsch.";
+              throw e;
+            });
+            localStorage.setItem(TOKEN, r.token);
+            return r.user;
+          },
+          logout: async () => {
+            try {
+              await http("POST", "/auth/logout");
+            } catch {}
+            localStorage.removeItem(TOKEN);
+            return null;
+          },
+          me: () => http("GET", "/me"),
+          api: ({ method, path, body }) => http(method, path, body),
+          chat_stream: ({ question, history }) => http("POST", "/chat", { question, history }),
+          check_update: async () => null,
+          install_update: async () => fail("internal", "Im Browser nicht verfügbar."),
+          open_web_panel: async () => (window.open("/", "_blank"), null),
+          show_in_folder: async () => null,
+          lv_get: ({ id }) => http("GET", `/lvs/${id}`),
+          lv_import: ({ fileName, data, projectId }) =>
+            http("POST", "/lvs", { file_name: fileName, data_base64: b64(data), project_id: projectId || null }),
+          lv_set_prices: ({ id, revision, prices }) => http("PUT", `/lvs/${id}/prices`, { revision, prices }),
+          lv_suggestions: ({ id }) => http("GET", `/lvs/${id}/suggestions`),
+          lv_delete: ({ id }) => http("DELETE", `/lvs/${id}`),
+          lv_export: async ({ id, format }) => {
+            const r = await http("GET", `/lvs/${id}/export/${format}`);
+            const a = document.createElement("a");
+            a.href = "data:application/octet-stream;base64," + r.data_base64;
+            a.download = r.file_name;
+            a.click();
+            return { path: r.file_name, missing_prices: r.missing_prices };
+          },
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) =>
+              cmds[cmd] ? cmds[cmd](args || {}) : fail("internal", "Unbekannter Command " + cmd),
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    </script>
+    <link data-trunk rel="rust" href="Cargo.toml" />
+  </head>
+  <body></body>
+</html>

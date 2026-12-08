@@ -88,7 +88,14 @@ fn static_items(q: &str) -> Vec<Item> {
             "Aktionen",
             Ic::Bell,
             "Neue Wiedervorlage",
-            Action::GoWith(Route::Reminders, Intent::NewReminder),
+            Action::GoWith(
+                Route::Reminders,
+                Intent::NewReminder {
+                    customer: None,
+                    project: None,
+                    lv: None,
+                },
+            ),
         ),
         Item::new(
             "Aktionen",

@@ -1,1 +1,43 @@
 /* Seite dashboard: nur Ergänzungen zum Designsystem in styles.css. */
+
+/* Kennzahlen */
+.dash-stats { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-bottom: 1rem; }
+.dash-tile { border-radius: var(--radius-lg); }
+.dash-tile:focus-visible { box-shadow: none; }
+.dash-tile:focus-visible .stat { border-color: var(--accent); box-shadow: var(--focus); }
+.dash-tile .stat { height: 100%; }
+.dash-sk .skeleton { padding: .2rem 0; }
+
+/* Spalten */
+.dash-grid { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr); align-items: start; }
+.dash-col { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+@media (max-width: 1100px) {
+  .dash-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Karten */
+.dash-page .card-head .icon { color: var(--text-3); }
+.dash-page .card-head h2 { font-size: .98rem; }
+.dash-page tr.click:focus-visible { box-shadow: none; }
+.dash-page tr.click:focus-visible td { background: var(--accent-soft); }
+.dash-progress { display: flex; align-items: center; gap: .5rem; min-width: 120px; }
+.dash-progress .meter { flex: 1; }
+.dash-none { display: flex; align-items: center; gap: .5rem; padding: 1.1rem; color: var(--text-3); }
+
+/* Einstieg im leeren Betrieb */
+.dash-welcome .empty { padding: 2.5rem 1rem 1.25rem; }
+.dash-steps { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); padding: 0 1.5rem 1.5rem; }
+.dash-step {
+  display: flex; align-items: flex-start; gap: .8rem; padding: 1rem; text-align: left;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  color: var(--text); cursor: pointer; transition: border-color .12s, background .12s;
+}
+.dash-step:hover { border-color: var(--accent); background: var(--accent-soft); }
+.dash-step:focus-visible { border-radius: var(--radius-lg); }
+.dash-step-nr {
+  width: 28px; height: 28px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--accent-text); font-weight: 700;
+}
+.dash-step-text { display: flex; flex-direction: column; gap: .2rem; }
+.dash-welcome .card-foot { gap: 1rem; }

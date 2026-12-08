@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use api_types::client::{
-    LvDetail, LvExport, LvImportRequest, LvSummary, PriceEntry, PriceSuggestion, PriceUpdateRequest,
+    LvDetail, LvExport, LvImportRequest, PriceEntry, PriceSuggestion, PriceUpdateRequest,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -22,11 +22,6 @@ fn check_id(id: &str) -> CmdResult<&str> {
     } else {
         Err(err("invalid_request", "Ungültige LV-ID."))
     }
-}
-
-#[tauri::command]
-pub async fn lv_list(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<LvSummary>> {
-    net::authed(&app, &state.http, Method::GET, "/lvs", None::<&()>).await
 }
 
 #[tauri::command]

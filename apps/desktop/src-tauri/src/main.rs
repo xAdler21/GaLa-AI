@@ -240,7 +240,6 @@ fn main() {
             me,
             chat_stream,
             api,
-            lvs::lv_list,
             lvs::lv_import,
             lvs::lv_get,
             lvs::lv_set_prices,

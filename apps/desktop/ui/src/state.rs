@@ -105,7 +105,12 @@ pub enum Intent {
     ImportLv {
         project: Option<Uuid>,
     },
-    NewReminder,
+    /// Neue Wiedervorlage, optional schon an Kunde, Projekt oder Angebot gebunden.
+    NewReminder {
+        customer: Option<Uuid>,
+        project: Option<Uuid>,
+        lv: Option<Uuid>,
+    },
     /// Preisauskunft mit diesem Suchbegriff öffnen.
     PriceSearch(String),
 }

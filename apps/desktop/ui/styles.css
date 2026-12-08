@@ -318,6 +318,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 /* --- Filter-Chips, Reiter, Werkzeugleiste -------------------------------------------------- */
 
 .toolbar { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; margin-bottom: .9rem; }
+.toolbar select { width: auto; }
 .chips { display: flex; gap: .35rem; flex-wrap: wrap; }
 .chip {
   display: inline-flex; align-items: center; gap: .35rem;
@@ -396,7 +397,13 @@ table.compact td, table.compact th { padding: .35rem .6rem; }
 .msg.err { background: var(--danger-soft); color: var(--danger); }
 .msg.warn { background: var(--warn-soft); color: var(--warn); }
 .msg.info { background: var(--info-soft); color: var(--info); }
-.callout { display: flex; gap: .6rem; align-items: flex-start; padding: .7rem .9rem; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); }
+.callout { display: flex; gap: .6rem; align-items: flex-start; flex-wrap: wrap; padding: .7rem .9rem; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); margin-bottom: .8rem; }
+.callout.ok { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+.callout.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.callout.danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--text); }
+.callout.danger > .icon { color: var(--danger); }
+.callout.ok > .icon { color: var(--ok); }
+.spinner.sm { width: 12px; height: 12px; border-width: 2px; vertical-align: -1px; }
 
 /* --- Dialoge ---------------------------------------------------------------------------- */
 

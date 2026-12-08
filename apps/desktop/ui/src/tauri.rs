@@ -2,8 +2,8 @@
 //! Die Namen und Signaturen entsprechen den Commands in `src-tauri/src/main.rs`.
 
 use api_types::client::{
-    ApiError, ChatResponse, ChatStreamEvent, ChatTurn, HealthResponse, LvDetail, LvSummary,
-    PriceEntry, PriceSuggestion, UserInfo,
+    ApiError, ChatResponse, ChatStreamEvent, ChatTurn, HealthResponse, LvDetail, PriceEntry,
+    PriceSuggestion, UserInfo,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::*;
@@ -223,10 +223,6 @@ struct ExportArgs<'a> {
 #[derive(Serialize)]
 struct PathArg<'a> {
     path: &'a str,
-}
-
-pub async fn lv_list() -> Res<Vec<LvSummary>> {
-    call("lv_list", &NoArgs {}).await
 }
 
 /// Importiert eine GAEB-Datei, optional gleich in ein Projekt.

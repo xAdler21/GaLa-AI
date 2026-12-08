@@ -76,16 +76,8 @@ jobs:
         run: mkdir -p ui/dist
       - name: Format
         run: cargo fmt --all --check
-      # shortcut: Die Seiten unter ui/src/pages sind Platzhalter, bis sie neu gebaut sind; bis
-      # dahin meldet Clippy ungenutzte Komponenten und API-Funktionen (dead_code). Der Schritt
-      # läuft und zeigt die Fehler, macht den Job aber nicht rot; alle übrigen Befunde prüft der
-      # Schritt danach streng. Mit den neuen Seiten continue-on-error und den zweiten Schritt
-      # entfernen (keine dauerhafte -A dead_code-Lockerung).
       - name: Clippy (Oberfläche, WASM)
-        continue-on-error: true
         run: cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings
-      - name: Clippy (Oberfläche, WASM, ohne dead_code)
-        run: cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings -A dead_code
       - name: Clippy (Tauri)
         run: cargo clippy -p gala-ai-desktop --all-targets -- -D warnings
       - name: Tests

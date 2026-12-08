@@ -1,1 +1,44 @@
 /* Seite settings: nur Ergänzungen zum Designsystem in styles.css. */
+
+.settings-section-head { display: flex; align-items: flex-start; gap: .7rem; margin-bottom: .35rem; }
+.settings-section-head h2 { margin: .2rem 0 0; }
+.settings-section-head p { margin: .1rem 0 0; }
+.settings-section-icon {
+  width: 32px; height: 32px; flex: none; border-radius: var(--radius);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent-soft); color: var(--accent);
+}
+
+/* Zeile: Beschriftung links, Bedienelement rechts. */
+.settings-row { display: flex; align-items: center; gap: .6rem 1rem; padding: .8rem 0; flex-wrap: wrap; }
+.settings-row + .settings-row { border-top: 1px solid var(--border); }
+.settings-row-text { flex: 1; min-width: 240px; }
+.settings-row-title { font-weight: 600; }
+.settings-row-desc { font-size: .85rem; color: var(--text-2); overflow-wrap: anywhere; }
+.settings-row-control { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.settings-check { margin: 0; }
+.settings-check input { width: 18px; height: 18px; }
+
+.settings-account { display: flex; align-items: center; gap: .8rem; padding-top: .6rem; flex-wrap: wrap; }
+.settings-avatar { width: 40px; height: 40px; font-size: .9rem; }
+.settings-update { padding-top: .8rem; border-top: 1px solid var(--border); }
+
+/* Firmendaten: ein fieldset sperrt alle Felder für Nicht-Admins und während des Speicherns. */
+.settings-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.settings-callout { margin-bottom: 1rem; color: var(--text-2); }
+.settings-callout .icon { color: var(--info); }
+.settings-warn { display: flex; align-items: center; gap: .35rem; margin: -.55rem 0 .9rem; font-size: .8rem; color: var(--warn); }
+.settings-savebar {
+  position: sticky; bottom: .75rem; z-index: 2;
+  display: flex; align-items: center; gap: .5rem; padding: .65rem .9rem;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow);
+}
+
+.settings-keys td:first-child { width: 40%; }
+.settings-keys .kbd + .kbd { margin-left: .2rem; }
+.settings-or { margin: 0 .4rem; font-size: .8rem; color: var(--text-3); }
+.settings-keys tr.settings-keys-group td {
+  background: var(--surface-2); color: var(--text-2);
+  font-size: .76rem; font-weight: 650; text-transform: uppercase; letter-spacing: .04em;
+}
+.settings-keys tbody tr.settings-keys-group:hover td { background: var(--surface-2); }
