@@ -33,9 +33,9 @@ fi
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 compose=(docker compose -p gala "${env_files[@]}" -f "$repo/deploy/$role/compose.yml")
 
-# gala-ocr: /srv/gala/data ist per NFS mit root_squash eingebunden (Rechte 0750, gala). dockerd
-# prüft die Bind-Quelle als root (= nobody) per stat; das scheitert gelegentlich mit
-# "permission denied" und klappt beim nächsten Versuch.
+# gala-ocr: /srv/gala/data ist per NFS mit root_squash eingebunden. dockerd prüft die
+# Bind-Quelle als root (= nobody) per stat; bei Rechten 0750 scheiterte das gelegentlich mit
+# "permission denied". Seit 0751 (coordinator/install.sh) bleibt der Neuversuch als Absicherung.
 if [ "$role" = ocr ] && [ "${1:-}" = up ]; then
   for _ in 1 2; do
     "${compose[@]}" "$@" && exit 0
