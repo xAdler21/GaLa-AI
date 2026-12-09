@@ -31,5 +31,16 @@ if [ -r /etc/gala/image.env ]; then
 fi
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-exec docker compose -p gala "${env_files[@]}" \
-  -f "$repo/deploy/$role/compose.yml" "$@"
+compose=(docker compose -p gala "${env_files[@]}" -f "$repo/deploy/$role/compose.yml")
+
+# gala-ocr: /srv/gala/data ist per NFS mit root_squash eingebunden (Rechte 0750, gala). dockerd
+# prüft die Bind-Quelle als root (= nobody) per stat; das scheitert gelegentlich mit
+# "permission denied" und klappt beim nächsten Versuch.
+if [ "$role" = ocr ] && [ "${1:-}" = up ]; then
+  for _ in 1 2; do
+    "${compose[@]}" "$@" && exit 0
+    echo "[gala] compose up gescheitert, neuer Versuch in 10 s" >&2
+    sleep 10
+  done
+fi
+exec "${compose[@]}" "$@"
