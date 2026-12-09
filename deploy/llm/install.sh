@@ -57,6 +57,14 @@ if [ ! -f "$GALA_ETC/llm.env" ]; then
 fi
 write_hosts_block
 
+# Automatische Updates bringen neue NVIDIA-Bibliotheken, das passende Kernelmodul lädt erst ein
+# Neustart: deshalb nachts aktualisieren und bei Bedarf gleich neu starten.
+log "Automatische Updates: nachts, Neustart bei Bedarf um 03:30"
+install -m 0644 "$SCRIPT_DIR/52gala-auto-reboot" /etc/apt/apt.conf.d/52gala-auto-reboot
+install -d -m 0755 /etc/systemd/system/apt-daily-upgrade.timer.d
+install -m 0644 "$SCRIPT_DIR/gala-nachts.conf" /etc/systemd/system/apt-daily-upgrade.timer.d/gala-nachts.conf
+systemctl daemon-reload
+
 log "Firewall: 8080 nur von gala-coordinator und gala-ocr, 8082 (Reranker) nur von gala-coordinator"
 ufw_base
 ufw_allow_from "$GALA_COORDINATOR_IP" 8080 'llama-server (coordinator)'

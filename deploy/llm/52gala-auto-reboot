@@ -1,0 +1,11 @@
+// gala-llm: Automatische Updates laufen weiter (nachts, siehe gala-nachts.conf); steht danach
+// ein Neustart an, startet die VM um 03:30 neu. Installiert von deploy/llm/install.sh nach
+// /etc/apt/apt.conf.d/52gala-auto-reboot.
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+
+// Neue NVIDIA-Bibliothek bei noch geladenem alten Kernelmodul: nvidia-smi scheitert, der
+// LLM-Container käme nach einem Neustart nicht mehr hoch. Das Paket fordert dafür nicht immer
+// selbst einen Neustart an, also hier anmelden.
+DPkg::Post-Invoke { "if command -v nvidia-smi >/dev/null 2>&1 && [ -r /proc/driver/nvidia/version ] && ! nvidia-smi >/dev/null 2>&1; then touch /var/run/reboot-required; echo nvidia-treiber >> /var/run/reboot-required.pkgs; fi; true"; };
