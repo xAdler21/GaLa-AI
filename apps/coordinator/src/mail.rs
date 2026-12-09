@@ -2,6 +2,7 @@
 //! `GALA_MAIL_FROM`) und Zerlegen eingegangener Mails. Zugangsdaten stehen in den URLs aus der
 //! Umgebung und werden nie geloggt.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ pub const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.sprea
 const NET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Mails je Abruf; der Rest kommt beim nächsten.
 const MAX_PER_POLL: usize = 50;
+/// Längste Wartezeit auf einen Befehl an den Mailserver (Suche, Abruf einer Mail, Markieren).
+const CMD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Größere Mails (Anhänge) werden nicht übernommen.
 const MAX_MAIL_BYTES: usize = 25 * 1024 * 1024;
 
@@ -93,6 +96,24 @@ pub struct MailParts {
     pub date: Option<DateTime<Utc>>,
     pub body: String,
     pub attachments: Vec<Attachment>,
+    /// Automatische Antwort: Abwesenheitsnotiz oder Unzustellbarkeitsbericht.
+    pub auto: bool,
+}
+
+/// RFC 3834 (`Auto-Submitted`), übliche Kennungen von Abwesenheitsnotizen und
+/// Unzustellbarkeitsberichte (`multipart/report`).
+fn is_auto_reply(msg: &mail_parser::Message<'_>) -> bool {
+    let h = msg.headers();
+    let text = |name: &str| {
+        h.value(name)
+            .and_then(|v| v.as_text())
+            .map(|t| t.trim().to_ascii_lowercase())
+    };
+    text("Auto-Submitted").is_some_and(|v| v.split(';').next().is_some_and(|t| t.trim() != "no"))
+        || h.contains("X-Autoreply")
+        || h.contains("X-Autorespond")
+        || text("Precedence").as_deref() == Some("auto_reply")
+        || msg.is_content_type("multipart", "report")
 }
 
 pub fn parse_mail(raw: &[u8]) -> Option<MailParts> {
@@ -125,6 +146,7 @@ pub fn parse_mail(raw: &[u8]) -> Option<MailParts> {
             .and_then(|d| DateTime::from_timestamp(d.to_timestamp(), 0)),
         body: msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default(),
         attachments,
+        auto: is_auto_reply(&msg),
     })
 }
 
@@ -246,7 +268,8 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
         .map(|b| b.with_root_certificates(roots).with_no_client_auth())
 }
 
-async fn connect(t: &ImapTarget) -> Result<Session, String> {
+/// Sitzung und UIDVALIDITY des Postfachs (UIDs gelten nur zusammen damit).
+async fn connect(t: &ImapTarget) -> Result<(Session, u32), String> {
     let tcp = tokio::time::timeout(
         NET_TIMEOUT,
         tokio::net::TcpStream::connect((t.host.as_str(), t.port)),
@@ -277,29 +300,62 @@ async fn connect(t: &ImapTarget) -> Result<Session, String> {
         .login(&t.user, &t.pass)
         .await
         .map_err(|(e, _)| format!("Anmeldung fehlgeschlagen: {e}"))?;
-    session
+    let mailbox = session
         .select(&t.mailbox)
         .await
         .map_err(|e| format!("Postfach {} nicht wählbar: {e}", t.mailbox))?;
-    Ok(session)
+    Ok((session, mailbox.uid_validity.unwrap_or(0)))
+}
+
+/// Je Mail eine Datei `imap-inflight-<uidvalidity>-<uid>` mit der Zahl der Versuche, solange sie
+/// gespeichert wird: Bricht ihr Auslesen den Prozess ab (PDFium, präparierter Anhang), käme sie
+/// sonst nach jedem Neustart wieder.
+const INFLIGHT_PREFIX: &str = "imap-inflight-";
+/// Nach so vielen abgebrochenen Versuchen wird eine Mail ohne Speichern als gelesen markiert.
+const MAX_TRIES: u32 = 2;
+
+/// Bisherige Versuche laut Zustandsdatei (fehlt oder unlesbar: keine).
+fn tries_of(content: Option<&str>) -> u32 {
+    content.and_then(|c| c.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Wartet höchstens [`CMD_TIMEOUT`] auf den Mailserver: Eine still abgebrochene Verbindung
+/// darf den Abruf nicht für immer anhalten.
+async fn within<T>(
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(CMD_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("Zeitüberschreitung beim {what}")))
 }
 
 /// Ruft ungelesene Mails mit Anfragenummer im Betreff ab. Gespeicherte Antworten werden als
-/// gelesen markiert; Mails ohne passende Anfrage bleiben ungelesen (für einen Menschen).
-async fn poll_once(state: &AppState, t: &ImapTarget) -> Result<(usize, usize), String> {
-    let mut session = tokio::time::timeout(Duration::from_secs(60), connect(t))
+/// gelesen markiert; Mails ohne passende Anfrage bleiben ungelesen (für einen Menschen) und
+/// werden bis zum Neustart nicht erneut geladen (`skip`: UIDVALIDITY und UID).
+async fn poll_once(
+    state: &AppState,
+    t: &ImapTarget,
+    skip: &mut HashSet<(u32, u32)>,
+) -> Result<(usize, usize), String> {
+    let (mut session, validity) = tokio::time::timeout(Duration::from_secs(60), connect(t))
         .await
         .map_err(|_| "Zeitüberschreitung bei der Anmeldung".to_string())??;
-    let mut uids: Vec<u32> = session
-        .uid_search("UNSEEN SUBJECT \"ANF-\"")
-        .await
-        .map_err(|e| format!("Suche fehlgeschlagen: {e}"))?
-        .into_iter()
-        .collect();
-    uids.sort_unstable();
+    let mut uids: Vec<u32> = within("Suchen", async {
+        session
+            .uid_search("UNSEEN SUBJECT \"ANF-\"")
+            .await
+            .map_err(|e| format!("Suche fehlgeschlagen: {e}"))
+    })
+    .await?
+    .into_iter()
+    .collect();
+    uids.retain(|uid| !skip.contains(&(validity, *uid)));
+    // Neueste zuerst: Übersprungene Mails dürfen neue nicht verdrängen.
+    uids.sort_unstable_by(|a, b| b.cmp(a));
     let (mut stored, mut skipped) = (0, 0);
     for uid in uids.into_iter().take(MAX_PER_POLL) {
-        let raw = {
+        let raw = within("Abruf", async {
             let mut fetches = session
                 .uid_fetch(uid.to_string(), "BODY.PEEK[]")
                 .await
@@ -311,31 +367,66 @@ async fn poll_once(state: &AppState, t: &ImapTarget) -> Result<(usize, usize), S
                     raw = Some(body.to_vec());
                 }
             }
-            raw
-        };
+            Ok(raw)
+        })
+        .await?;
         let Some(raw) = raw.filter(|r| r.len() <= MAX_MAIL_BYTES) else {
+            skip.insert((validity, uid));
             skipped += 1;
             continue;
         };
-        match crate::inquiries::store_mail(state, &raw).await {
+        let inflight = state
+            .cfg
+            .state_dir
+            .join(format!("{INFLIGHT_PREFIX}{validity}-{uid}"));
+        let tries = tries_of(std::fs::read_to_string(&inflight).ok().as_deref());
+        if tries >= MAX_TRIES {
+            flag_seen(&mut session, uid).await?;
+            let _ = std::fs::remove_file(&inflight);
+            tracing::error!(
+                uid,
+                "IMAP: Speichern dieser Mail brach wiederholt ab; als gelesen markiert, \
+                 Antwort bitte von Hand hochladen"
+            );
+            skipped += 1;
+            continue;
+        }
+        std::fs::write(&inflight, (tries + 1).to_string())
+            .map_err(|e| format!("Zustandsdatei nicht schreibbar: {e}"))?;
+        // Ohne Zeitgrenze: Ein abgebrochenes Speichern zählte sonst als Absturz.
+        let saved = crate::inquiries::store_mail(state, &raw).await;
+        let _ = std::fs::remove_file(&inflight);
+        match saved {
             Ok(true) => {
-                let res = session
-                    .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
-                    .await
-                    .map_err(|e| format!("Markieren fehlgeschlagen: {e}"))?;
-                tokio::pin!(res);
-                while res.next().await.is_some() {}
+                flag_seen(&mut session, uid).await?;
                 stored += 1;
             }
-            Ok(false) => skipped += 1,
+            Ok(false) => {
+                skip.insert((validity, uid));
+                skipped += 1;
+            }
             Err(e) => {
                 tracing::warn!(uid, error = %e, "IMAP: Antwort nicht gespeichert");
                 skipped += 1;
             }
         }
     }
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(CMD_TIMEOUT, session.logout()).await;
     Ok((stored, skipped))
+}
+
+/// Markiert eine Mail als gelesen.
+async fn flag_seen(session: &mut Session, uid: u32) -> Result<(), String> {
+    within("Markieren", async {
+        let res = session
+            .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+            .await
+            .map_err(|e| format!("Markieren fehlgeschlagen: {e}"))?;
+        tokio::pin!(res);
+        while res.next().await.is_some() {}
+        Ok(())
+    })
+    .await
 }
 
 /// Ruft das Postfach alle `GALA_IMAP_POLL_S` Sekunden ab, bis `stop`.
@@ -352,8 +443,9 @@ pub async fn run_imap(state: AppState, stop: CancellationToken) {
     };
     tracing::info!(host = %target.host, mailbox = %target.mailbox, "IMAP-Abruf aktiv");
     let mut last_error: Option<String> = None;
+    let mut skip = HashSet::new();
     loop {
-        match poll_once(&state, &target).await {
+        match poll_once(&state, &target, &mut skip).await {
             Ok((stored, skipped)) => {
                 if stored > 0 || skipped > 0 {
                     tracing::info!(stored, skipped, "IMAP: Antworten abgerufen");
@@ -452,5 +544,32 @@ Content-Transfer-Encoding: base64\r\n\r\nU3BsaXR0OzIyLDAw\r\n--b--\r\n";
         assert_eq!(m.date.unwrap().to_rfc3339(), "2026-12-08T09:00:00+00:00");
         let no_id = parse_mail(b"Subject: x\r\n\r\nHallo").unwrap();
         assert!(no_id.message_id.starts_with("sha256:"));
+        assert!(!m.auto && !no_id.auto);
+    }
+
+    #[test]
+    fn auto_replies_are_recognized() {
+        let auto = |raw: &[u8]| parse_mail(raw).unwrap().auto;
+        assert!(auto(
+            b"Subject: Automatische Antwort: ANF-2026-0003\r\n\
+              Auto-Submitted: auto-replied\r\n\r\nIch bin im Urlaub."
+        ));
+        assert!(!auto(b"Subject: x\r\nAuto-Submitted: no\r\n\r\nHallo"));
+        assert!(auto(b"Subject: x\r\nX-Autoreply: yes\r\n\r\nHallo"));
+        assert!(auto(b"Subject: x\r\nPrecedence: auto_reply\r\n\r\nHallo"));
+        assert!(!auto(b"Subject: x\r\nPrecedence: bulk\r\n\r\nHallo"));
+        assert!(auto(
+            b"Subject: Unzustellbar: ANF-2026-0003\r\nMIME-Version: 1.0\r\n\
+              Content-Type: multipart/report; report-type=delivery-status; boundary=\"r\"\r\n\r\n\
+              --r\r\nContent-Type: text/plain\r\n\r\nNicht zustellbar.\r\n--r--\r\n"
+        ));
+    }
+
+    #[test]
+    fn inflight_tries_are_read_leniently() {
+        assert_eq!(tries_of(Some("1\n")), 1);
+        assert_eq!(tries_of(Some("2")), 2);
+        assert_eq!(tries_of(Some("Müll")), 0);
+        assert_eq!(tries_of(None), 0);
     }
 }

@@ -248,19 +248,27 @@ pub struct NewReply<'a> {
 }
 
 /// Speichert eine Antwort (eine Mail nur einmal, über die Message-ID) und setzt eine offene
-/// Anfrage auf „beantwortet“. `None`: Mail war schon da.
-pub async fn add_reply(pool: &PgPool, r: &NewReply<'_>) -> Result<Option<Uuid>, sqlx::Error> {
+/// Anfrage auf „beantwortet“. `auto_reply` = Grund bei einer automatischen Antwort
+/// (Abwesenheit, Unzustellbar): ohne Statuswechsel, nicht auslesen, der Grund steht als
+/// Fehler beim Auslesen. `None`: Mail war schon da.
+pub async fn add_reply(
+    pool: &PgPool,
+    r: &NewReply<'_>,
+    auto_reply: Option<&str>,
+) -> Result<Option<Uuid>, sqlx::Error> {
     let clean = |s: &str| s.replace('\0', "");
     let mut tx = pool.begin().await?;
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO inquiry_reply (inquiry_id, source, message_id, from_addr, subject, \
-                                    received_at, body, files, text, created_by) \
-         VALUES ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8, $9, $10) \
+                                    received_at, body, files, text, created_by, parse_state, \
+                                    parse_error) \
+         VALUES ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8, $9, $10, \
+                 CASE WHEN $11::text IS NULL THEN 'wartet' ELSE 'fehler' END, $11) \
          ON CONFLICT (message_id) DO NOTHING RETURNING id",
     )
     .bind(r.inquiry_id)
     .bind(r.source)
-    .bind(r.message_id)
+    .bind(r.message_id.map(clean))
     .bind(clean(r.from_addr))
     .bind(clean(r.subject))
     .bind(r.received_at)
@@ -268,9 +276,10 @@ pub async fn add_reply(pool: &PgPool, r: &NewReply<'_>) -> Result<Option<Uuid>, 
     .bind(&r.files)
     .bind(clean(r.text))
     .bind(r.created_by)
+    .bind(auto_reply)
     .fetch_optional(&mut *tx)
     .await?;
-    if id.is_some() {
+    if id.is_some() && auto_reply.is_none() {
         sqlx::query(
             "UPDATE inquiry SET status = 'beantwortet', updated_at = now() \
              WHERE id = $1 AND status IN ('entwurf', 'versendet')",
@@ -353,7 +362,7 @@ pub struct ParsedPrice {
 }
 
 /// Schließt das Auslesen ab: ersetzt die noch nicht bestätigten Vorschläge dieser Antwort durch
-/// `prices` (Fehler: nur Stand und Text).
+/// `prices`, ohne die schon bestätigten noch einmal (Fehler: nur Stand und Text).
 pub async fn finish_reply(
     pool: &PgPool,
     reply_id: Uuid,
@@ -378,7 +387,10 @@ pub async fn finish_reply(
                  CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::date[], \
                                    $7::text[]) AS u(bezeichnung, einheit, ep, mindestmenge, \
                                                     gueltig_bis, hinweis) \
-                 WHERE r.id = $1",
+                 WHERE r.id = $1 AND NOT EXISTS ( \
+                     SELECT 1 FROM supplier_price b WHERE b.reply_id = r.id \
+                        AND b.status = 'bestaetigt' AND b.bezeichnung = u.bezeichnung \
+                        AND b.einheit = u.einheit AND b.ep = u.ep::numeric)",
             )
             .bind(reply_id)
             .bind(col(|r| &r.bezeichnung))

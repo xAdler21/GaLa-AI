@@ -176,6 +176,17 @@ impl PriceEdit {
         }
     }
 
+    /// Weicht die Zeile vom Serverstand `p` ab, also von Hand geändert (Formate wie in `of`)?
+    fn differs(&self, p: &SupplierPrice) -> bool {
+        self.bezeichnung.get_untracked() != p.bezeichnung
+            || self.einheit.get_untracked() != p.einheit
+            || self.ep.get_untracked() != fmt::num(p.ep, 2)
+            || self.mindestmenge.get_untracked()
+                != p.mindestmenge.map(|m| fmt::num(m, 0)).unwrap_or_default()
+            || self.gueltig_bis.get_untracked() != p.gueltig_bis
+            || self.hinweis.get_untracked() != p.hinweis
+    }
+
     /// Neue Zeile, vorbelegt mit einer angefragten Position.
     fn blank(item: Option<&InquiryItem>) -> Self {
         Self {
@@ -213,6 +224,30 @@ impl PriceEdit {
     }
 }
 
+/// Zusammenführen statt ersetzen: von Hand geänderte Zeilen (gemessen am bisherigen
+/// Serverstand `base`) bleiben mit dem neuen Status stehen, ebenso noch nicht gespeicherte
+/// neue Zeilen; alles andere kommt aus `new`.
+fn merge_prices(
+    cur: &[PriceEdit],
+    base: &[SupplierPrice],
+    new: &[SupplierPrice],
+) -> Vec<PriceEdit> {
+    let mut v: Vec<PriceEdit> = new
+        .iter()
+        .map(|p| {
+            cur.iter()
+                .find(|e| e.id == Some(p.id) && base.iter().any(|b| b.id == p.id && e.differs(b)))
+                .map(|e| PriceEdit {
+                    status: p.status,
+                    ..*e
+                })
+                .unwrap_or_else(|| PriceEdit::of(p))
+        })
+        .collect();
+    v.extend(cur.iter().filter(|e| e.id.is_none()).copied());
+    v
+}
+
 #[component]
 pub fn InquiryPage(id: Uuid) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -227,9 +262,18 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
             return;
         }
         ctx.crumb.set(Some(d.inquiry.nr.clone()));
-        prices.set(d.prices.iter().map(PriceEdit::of).collect());
+        let merged = detail.with_untracked(|old| {
+            let base = old
+                .as_ref()
+                .map(|o| o.prices.as_slice())
+                .unwrap_or_default();
+            prices.with_untracked(|cur| merge_prices(cur, base, &d.prices))
+        });
+        prices.set(merged);
         detail.set(Some(d));
     };
+    // Einmal je Seite: Kinder, die mit `detail` neu entstehen, dürfen ihn nicht entsorgen.
+    let on_detail = Callback::new(apply);
     let load = move || {
         spawn_local(async move {
             match api::get::<InquiryDetail>(&format!("/inquiries/{id}")).await {
@@ -270,10 +314,13 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
                 if replies_done {
                     apply(d);
                 } else {
-                    detail.try_update(|old| {
-                        if let Some(o) = old {
+                    // Nur bei einer Änderung melden, sonst baut die Seite alle 5 s neu auf.
+                    detail.try_maybe_update(|old| match old {
+                        Some(o) if o.replies != d.replies => {
                             o.replies = d.replies;
+                            (true, ())
                         }
+                        _ => (false, ()),
                     });
                 }
             }
@@ -341,16 +388,11 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
         );
     };
 
-    let body = move || {
-        let Some(d) = detail.get() else {
-            return if load_error.with(Option::is_some) {
-                ().into_any()
-            } else {
-                view! { <Skeleton/> }.into_any()
-            };
-        };
+    // Kopf (Anfrage, Versand) und Antworten folgen `detail`; Antwortformular und Preistabelle
+    // entstehen nur beim ersten Laden, damit ihre Eingaben bei Änderungen stehen bleiben.
+    let head = move || {
+        let d = detail.get()?;
         let i = d.inquiry.clone();
-        let supplier_id = i.supplier.id;
         let sent = i.sent_at.map(|t| {
             format!(
                 "{} ({})",
@@ -377,22 +419,10 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
             ("Versendet", sent.unwrap_or_else(|| "noch nicht".into())),
         ];
         let lv = i.lv.clone();
-        let items = d.items.clone();
-        // „Preis erfassen“: erste angefragte Position ohne Preiszeile vorbelegen.
-        let add_price = move || {
-            prices.update(|p| {
-                let next = items.iter().find(|it| {
-                    !p.iter()
-                        .any(|x| x.bezeichnung.get_untracked() == it.bezeichnung)
-                });
-                p.push(PriceEdit::blank(next));
-            });
-        };
         let mail = d.mail.clone();
         let (subject, text) = (mail.subject.clone(), mail.body.clone());
         let is_draft = i.status == InquiryStatus::Entwurf;
-        view! {
-            <div class="buy-detail">
+        Some(view! {
                 <div class="card">
                     <div class="card-head"><h2>"Anfrage"</h2></div>
                     <div class="card-body">
@@ -445,15 +475,58 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
                     </div>
                     </div>
                 </div>
+        })
+    };
+    // Eigenes Memo: Preisänderungen bauen die Antwortkarten nicht neu (aufgeklappter Text bleibt).
+    let reply_list = Memo::new(move |_| {
+        detail.with(|d| d.as_ref().map(|d| d.replies.clone()).unwrap_or_default())
+    });
+    let replies = move || {
+        let r = reply_list.get();
+        if r.is_empty() {
+            view! { <p class="small muted">"Noch keine Antwort. Antworten per Mail kommen automatisch an, wenn der Abruf eingerichtet ist; sonst hier hochladen."</p> }.into_any()
+        } else {
+            r.into_iter()
+                .map(|r| view! { <ReplyCard inquiry=id r on_change=on_detail/> })
+                .collect_view()
+                .into_any()
+        }
+    };
+    let loaded = Memo::new(move |_| detail.with(Option::is_some));
+    let body = move || {
+        if !loaded.get() {
+            return if load_error.with(Option::is_some) {
+                ().into_any()
+            } else {
+                view! { <Skeleton/> }.into_any()
+            };
+        }
+        let Some(supplier_id) =
+            detail.with_untracked(|d| d.as_ref().map(|d| d.inquiry.supplier.id))
+        else {
+            return ().into_any();
+        };
+        // „Preis erfassen“: erste angefragte Position ohne Preiszeile vorbelegen.
+        let add_price = move || {
+            detail.with_untracked(|d| {
+                let items = d.as_ref().map(|d| d.items.as_slice()).unwrap_or_default();
+                prices.update(|p| {
+                    let next = items.iter().find(|it| {
+                        !p.iter()
+                            .any(|x| x.bezeichnung.get_untracked() == it.bezeichnung)
+                    });
+                    p.push(PriceEdit::blank(next));
+                });
+            });
+        };
+        view! {
+            <div class="buy-detail">
+                {head}
                 <div class="card span-2">
                     <div class="card-head"><h2>"Antworten"</h2></div>
                     <div class="card-body">
-                    {if d.replies.is_empty() {
-                        view! { <p class="small muted">"Noch keine Antwort. Antworten per Mail kommen automatisch an, wenn der Abruf eingerichtet ist; sonst hier hochladen."</p> }.into_any()
-                    } else {
-                        d.replies.iter().cloned().map(|r| view! { <ReplyCard inquiry=id r on_change=Callback::new(apply)/> }).collect_view().into_any()
-                    }}
-                    <ReplyForm inquiry=id on_saved=Callback::new(apply)/>
+                    {replies}
+                    <ReplyForm inquiry=id on_saved=on_detail/>
                     </div>
                 </div>
                 <div class="card span-2">
@@ -482,13 +555,22 @@ pub fn InquiryPage(id: Uuid) -> impl IntoView {
         })
     });
     let status = move || detail.with(|d| d.as_ref().map(|d| d.inquiry.status));
+    // Wieder öffnen auf den Stand, den die Anfrage tatsächlich hat.
+    let reopen = move || {
+        let s = detail.with_untracked(|d| match d {
+            Some(d) if !d.replies.is_empty() => InquiryStatus::Beantwortet,
+            Some(d) if d.inquiry.sent_at.is_some() => InquiryStatus::Versendet,
+            _ => InquiryStatus::Entwurf,
+        });
+        set_status(s);
+    };
     view! {
         <div class="page">
             <PageHeader title=title>
                 {move || status().map(|s| view! { <Badge tone=status_tone(s) label=s.label()/> })}
                 {move || match status() {
                     Some(InquiryStatus::Erledigt) => view! {
-                        <button class="btn ghost" on:click=move |_| set_status(InquiryStatus::Beantwortet)>"Wieder öffnen"</button>
+                        <button class="btn ghost" on:click=move |_| reopen()>"Wieder öffnen"</button>
                     }.into_any(),
                     Some(_) => view! {
                         <button class="btn ghost" on:click=move |_| set_status(InquiryStatus::Erledigt)><Icon icon=Ic::Check size=16/>"Erledigt"</button>
@@ -530,7 +612,7 @@ fn ReplyCard(inquiry: Uuid, r: InquiryReply, on_change: Callback<InquiryDetail>)
             .await
             {
                 Ok(d) => {
-                    on_change.run(d);
+                    on_change.try_run(d);
                     ctx.ok("Wird neu ausgelesen");
                 }
                 Err(e) => ctx.error(&e),
@@ -630,7 +712,7 @@ fn ReplyForm(inquiry: Uuid, on_saved: Callback<InquiryDetail>) -> impl IntoView 
                     text.try_set(String::new());
                     file.try_set(None);
                     error.try_set(None);
-                    on_saved.run(d);
+                    on_saved.try_run(d);
                     ctx.ok("Antwort gespeichert, die Preise werden ausgelesen");
                 }
                 Err(e) => {
@@ -647,7 +729,7 @@ fn ReplyForm(inquiry: Uuid, on_saved: Callback<InquiryDetail>) -> impl IntoView 
             <div class="buy-actions">
                 <label class="btn secondary">
                     <Icon icon=Ic::Upload size=16/>"Datei wählen (PDF, Excel, Mail als .eml)"
-                    <input type="file" class="hidden" accept=".pdf,.xlsx,.xlsm,.xls,.ods,.csv,.txt,.eml"
+                    <input type="file" class="hidden" accept=".pdf,.xlsx,.xlsm,.csv,.txt,.eml"
                         on:change=move |e| {
                             let el = event_target::<web_sys::HtmlInputElement>(&e);
                             let f = el.files().and_then(|f| f.get(0));
@@ -674,7 +756,11 @@ fn PriceTable(
     on_change: Callback<()>,
 ) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
+    let busy = RwSignal::new(false);
     let save = move |p: PriceEdit| {
+        if busy.get_untracked() {
+            return;
+        }
         let input = match p.input(supplier_id, inquiry) {
             Ok(i) => i,
             Err(m) => {
@@ -682,15 +768,26 @@ fn PriceTable(
                 return;
             }
         };
+        busy.set(true);
         spawn_local(async move {
             let res: Res<SupplierPrice> = match p.id {
                 Some(id) => api::put(&format!("/supplier-prices/{id}"), &input).await,
                 None => api::post("/supplier-prices", &input).await,
             };
+            busy.try_set(false);
             match res {
-                Ok(_) => {
+                Ok(saved) => {
+                    // Neue Zeile ist ab jetzt die gespeicherte: kein zweites POST, und
+                    // nach dem Neuladen steht sie nicht doppelt da.
+                    if p.id.is_none() {
+                        prices.try_update(|v| {
+                            if let Some(x) = v.iter_mut().find(|x| x.ep == p.ep) {
+                                x.id = Some(saved.id);
+                            }
+                        });
+                    }
                     ctx.ok("Preis bestätigt");
-                    on_change.run(());
+                    on_change.try_run(());
                 }
                 Err(e) => ctx.error(&e),
             }
@@ -704,7 +801,7 @@ fn PriceTable(
             match api::delete(&format!("/supplier-prices/{id}")).await {
                 Ok(()) => {
                     ctx.ok("Preis gelöscht");
-                    on_change.run(());
+                    on_change.try_run(());
                 }
                 Err(e) => ctx.error(&e),
             }
@@ -740,7 +837,7 @@ fn PriceTable(
                                             view! { <Badge tone=Tone::Warn label="prüfen"/> }.into_any()
                                         }}</td>
                                         <td class="actions">
-                                            <button class="btn sm" on:click=move |_| save(p)>
+                                            <button class="btn sm" disabled=move || busy.get() on:click=move |_| save(p)>
                                                 <Icon icon=Ic::Check size=14/>{if confirmed { "Speichern" } else { "Bestätigen" }}
                                             </button>
                                             <button class="icon-btn" title="Löschen" on:click=move |_| remove(idx, p)><Icon icon=Ic::Trash size=14/></button>
@@ -753,5 +850,70 @@ fn PriceTable(
                 </div>
             }.into_any()
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api_types::client::SupplierRef;
+    use chrono::{DateTime, Utc};
+
+    fn sp(n: u128, bez: &str, ep: &str, status: SupplierPriceStatus) -> SupplierPrice {
+        SupplierPrice {
+            id: Uuid::from_u128(n),
+            supplier: SupplierRef {
+                id: Uuid::nil(),
+                name: String::new(),
+                email: String::new(),
+            },
+            inquiry_id: None,
+            inquiry_nr: None,
+            bezeichnung: bez.into(),
+            einheit: "t".into(),
+            ep: ep.parse().unwrap(),
+            mindestmenge: None,
+            gueltig_bis: None,
+            hinweis: String::new(),
+            status,
+            created_at: DateTime::<Utc>::default(),
+            similarity: 0.0,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_local_edits_and_new_rows() {
+        use SupplierPriceStatus::{Bestaetigt, Vorschlag};
+        let base = [
+            sp(1, "Schotter", "10", Vorschlag),
+            sp(2, "Splitt", "20", Vorschlag),
+            sp(3, "Sand", "30", Vorschlag),
+        ];
+        let mut cur: Vec<PriceEdit> = base.iter().map(PriceEdit::of).collect();
+        cur[0].ep.set("12,50".into());
+        cur.push(PriceEdit::blank(None));
+        // Gerade per POST gespeichert: id lokal gesetzt, im alten Serverstand fehlt sie.
+        cur.push(PriceEdit::of(&sp(9, "Mutterboden lokal", "15", Vorschlag)));
+        let new = [
+            sp(1, "Schotter", "10", Bestaetigt),
+            sp(2, "Splitt", "22", Vorschlag),
+            sp(4, "Kies", "40", Vorschlag),
+            sp(9, "Mutterboden", "15", Bestaetigt),
+        ];
+
+        let v = merge_prices(&cur, &base, &new);
+
+        let ids: Vec<_> = v.iter().map(|e| e.id).collect();
+        let id = |n| Some(Uuid::from_u128(n));
+        assert_eq!(ids, [id(1), id(2), id(4), id(9), None]);
+        // Von Hand geändert: Eingabe bleibt, Status kommt vom Server.
+        assert_eq!(v[0].ep.get_untracked(), "12,50");
+        assert_eq!(v[0].status, Bestaetigt);
+        // Unberührt: Serverwert.
+        assert_eq!(v[1].ep.get_untracked(), fmt::num(new[1].ep, 2));
+        assert_eq!(v[2].bezeichnung.get_untracked(), "Kies");
+        // Nach POST: Serverzeile ersetzt die lokale, kein Doppel.
+        assert_eq!(v[3].bezeichnung.get_untracked(), "Mutterboden");
+        assert_eq!(v[3].status, Bestaetigt);
     }
 }

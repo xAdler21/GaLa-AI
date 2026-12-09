@@ -849,6 +849,13 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
             </div>
         }
     };
+    // Auf Seitenebene angelegt: Wird der Dialog während des Speicherns geschlossen, kommt die
+    // neue Fassung (Angebotsnummer, Revision) trotzdem an.
+    let meta_saved = Callback::new(move |n: LvSummary| {
+        ctx.crumb.set(Some(n.name.clone()));
+        summary.set(Some(n));
+        meta_open.set(false);
+    });
 
     view! {
         <div class="page offer">
@@ -892,11 +899,7 @@ pub fn OfferPage(id: Uuid) -> impl IntoView {
             }}
             {move || (meta_open.get()).then(|| summary.get_untracked().map(|s| view! {
                 <MetaDialog s on_close=Callback::new(move |_| meta_open.set(false))
-                    on_saved=Callback::new(move |n: LvSummary| {
-                        ctx.crumb.set(Some(n.name.clone()));
-                        summary.set(Some(n));
-                        meta_open.set(false);
-                    })/>
+                    on_saved=meta_saved/>
             }))}
             {move || dup_open.get().then(|| summary.get_untracked().map(|s| view! {
                 <DuplicateDialog src=s on_close=Callback::new(move |_| dup_open.set(false))/>
@@ -1297,7 +1300,7 @@ fn MetaDialog(
                     } else {
                         ctx.ok("Angebotsdaten gespeichert");
                     }
-                    on_saved.run(n);
+                    on_saved.try_run(n);
                 }
                 Err(e) => {
                     ctx.handle_error(&e);

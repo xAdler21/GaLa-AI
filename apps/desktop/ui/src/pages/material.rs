@@ -236,6 +236,8 @@ pub fn MaterialTab(
                 let id = m.id;
                 spawn_local(async move {
                     match api::delete(&format!("{}/{id}", base.get_value())).await {
+                        // Tab inzwischen geschlossen: nicht mehr nachladen.
+                        Ok(()) if data.is_disposed() => {}
                         Ok(()) => load(),
                         Err(e) => ctx.error(&e),
                     }
@@ -461,6 +463,25 @@ pub fn MaterialTab(
     });
     let busy = move || data.with(|d| d.as_ref().is_some_and(job_busy));
     let has_needs = move || data.with(|d| d.as_ref().is_some_and(|d| !d.materials.is_empty()));
+    // Auf Ebene des Reiters angelegt: Schließt der Nutzer den Dialog während des Speicherns,
+    // kommt das Ergebnis trotzdem an (sonst fehlt die neue Zeile bzw. Anfrage bis zum Neuladen).
+    // Schließen tut sich jeder Dialog selbst, damit ein inzwischen geöffneter offen bleibt.
+    let material_saved = Callback::new(set_data);
+    let breakdown_saved =
+        Callback::new(move |(d, take): (LvMaterials, Option<(String, Decimal)>)| {
+            set_data(d);
+            if let Some(t) = take {
+                on_take_ep.try_run(t);
+            }
+        });
+    let inquiries_saved = Callback::new(move |n: usize| {
+        ctx.ok(if n == 1 {
+            "1 Preisanfrage angelegt".to_string()
+        } else {
+            format!("{n} Preisanfragen angelegt")
+        });
+        load_inquiries();
+    });
 
     view! {
         <div class="buy-tab">
@@ -504,7 +525,7 @@ pub fn MaterialTab(
             {move || edit.get().map(|(id, input)| view! {
                 <MaterialDialog lv id input positions
                     on_close=Callback::new(move |_| edit.set(None))
-                    on_saved=Callback::new(move |d| { set_data(d); edit.set(None); })/>
+                    on_saved=material_saved/>
             })}
             {move || breakdown_oz.get().and_then(|oz| {
                 let d = data.get_untracked()?;
@@ -512,11 +533,7 @@ pub fn MaterialTab(
                 Some(view! {
                     <BreakdownDialog lv pos=p data=d company=company.get_untracked().unwrap_or_default()
                         on_close=Callback::new(move |_| breakdown_oz.set(None))
-                        on_saved=Callback::new(move |(d, take): (LvMaterials, Option<(String, Decimal)>)| {
-                            set_data(d);
-                            breakdown_oz.set(None);
-                            if let Some(t) = take { on_take_ep.run(t) }
-                        })/>
+                        on_saved=breakdown_saved/>
                 })
             })}
             {move || ask.get().then(|| data.get_untracked().map(|d| {
@@ -524,11 +541,7 @@ pub fn MaterialTab(
                 view! {
                     <InquiryDialog lv needs=list needed_until=d.needed_until
                         on_close=Callback::new(move |_| ask.set(false))
-                        on_saved=Callback::new(move |n: usize| {
-                            ask.set(false);
-                            ctx.ok(if n == 1 { "1 Preisanfrage angelegt".to_string() } else { format!("{n} Preisanfragen angelegt") });
-                            load_inquiries();
-                        })/>
+                        on_saved=inquiries_saved/>
                 }
             }))}
         </div>
@@ -609,7 +622,10 @@ fn MaterialDialog(
             };
             busy.try_set(false);
             match res {
-                Ok(d) => on_saved.run(d),
+                Ok(d) => {
+                    on_saved.try_run(d);
+                    on_close.try_run(());
+                }
                 Err(e) => {
                     ctx.handle_error(&e);
                     error.try_set(Some(e.message));
@@ -792,7 +808,10 @@ fn BreakdownDialog(
             .await;
             busy.try_set(false);
             match res {
-                Ok(d) => on_saved.run((d, take.then_some((oz, ep)))),
+                Ok(d) => {
+                    on_saved.try_run((d, take.then_some((oz, ep))));
+                    on_close.try_run(());
+                }
                 Err(e) => {
                     ctx.handle_error(&e);
                     error.try_set(Some(e.message));
@@ -964,7 +983,10 @@ fn InquiryDialog(
             let res = api::post::<_, Vec<Inquiry>>("/inquiries", &body).await;
             busy.try_set(false);
             match res {
-                Ok(l) => on_saved.run(l.len()),
+                Ok(l) => {
+                    on_saved.try_run(l.len());
+                    on_close.try_run(());
+                }
                 Err(e) => {
                     ctx.handle_error(&e);
                     error.try_set(Some(e.message));

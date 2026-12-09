@@ -76,9 +76,8 @@ fn plausible(positionen: Vec<Pos>) -> Vec<EkRow> {
             && p.menge.is_finite()
             && p.menge > 0.0
             && !p.bezeichnung.trim().is_empty()
-            && p.gesamtpreis.is_none_or(|gp| {
-                (p.menge * p.einzelpreis_netto - gp).abs() <= (gp.abs() * 0.01).max(0.05)
-            });
+            && p.gesamtpreis
+                .is_none_or(|gp| !crate::inquiries::gp_mismatch(p.menge, p.einzelpreis_netto, gp));
         if !ok {
             continue;
         }
@@ -109,7 +108,8 @@ async fn read_one(llm: &LlmClient, doc: &Candidate) -> Result<Beleg, LlmError> {
     let messages = [ChatMessage::system(SYSTEM), ChatMessage::user(&doc.text)];
     let options = ChatOptions {
         temperature: 0.0,
-        max_tokens: Some(4000),
+        // Je Position 40–60 Token plus Denkphase; der Slot hat 16k Kontext.
+        max_tokens: Some(10_000),
         // Preislisten wiederholen sich absichtlich; DRY würde gleiche Zeilen unterdrücken.
         dry_multiplier: None,
     };
@@ -213,6 +213,8 @@ mod tests {
         let rows = plausible(vec![
             pos("Mauerscheibe 105x65x100", 12.0, 108.75, Some(1305.0)),
             pos("Massivstück", 1.0, 1850.0, Some(83.25)),
+            // EP auf Cent gedruckt (intern 0,3645)
+            pos("Klinker NF", 10_000.0, 0.36, Some(3645.0)),
             pos("Prunus avium", 2.0, 155.0, None),
             pos("Prunus avium", 2.0, 155.0, None),
             pos("Ohne Preis", 1.0, 0.0, None),
@@ -226,6 +228,7 @@ mod tests {
             got,
             [
                 ("Mauerscheibe 105x65x100", "108.75"),
+                ("Klinker NF", "0.36"),
                 ("Prunus avium", "155")
             ]
         );

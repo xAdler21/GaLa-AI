@@ -181,12 +181,35 @@ async fn einkauf_kreislauf() {
         text: "Pflaster 18,90 €/m²",
         created_by: None,
     };
-    let rid = db::inquiries::add_reply(&pool, &reply)
+    // Abwesenheitsnotiz: gespeichert, aber ohne Statuswechsel und ohne Auslesen.
+    let auto_msg = format!("<auto-{marker}@baustoff.test>");
+    let auto = NewReply {
+        message_id: Some(&auto_msg),
+        ..reply.clone()
+    };
+    let aid = db::inquiries::add_reply(&pool, &auto, Some("Automatische Antwort"))
+        .await
+        .unwrap()
+        .unwrap();
+    let a = db::inquiries::reply(&pool, aid).await.unwrap().unwrap();
+    assert_eq!(
+        (a.parse_state.as_str(), a.parse_error.as_deref()),
+        ("fehler", Some("Automatische Antwort"))
+    );
+    assert_eq!(
+        db::inquiries::get(&pool, inq.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "versendet"
+    );
+    let rid = db::inquiries::add_reply(&pool, &reply, None)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        db::inquiries::add_reply(&pool, &reply)
+        db::inquiries::add_reply(&pool, &reply, None)
             .await
             .unwrap()
             .is_none()
@@ -268,9 +291,17 @@ async fn einkauf_kreislauf() {
             .unwrap()
             .is_empty()
     );
-    // Bestätigte Preise überleben ein erneutes Auslesen.
+    // Bestätigte Preise überleben ein erneutes Auslesen und kommen nicht als Vorschlag wieder.
     assert!(db::inquiries::requeue_reply(&pool, rid).await.unwrap());
-    db::inquiries::finish_reply(&pool, rid, Ok(&[]))
+    let again = [ParsedPrice {
+        bezeichnung: d.bezeichnung.clone(),
+        einheit: "m2".into(),
+        ep: "18.5".into(),
+        mindestmenge: None,
+        gueltig_bis: None,
+        hinweis: String::new(),
+    }];
+    db::inquiries::finish_reply(&pool, rid, Ok(&again))
         .await
         .unwrap();
     assert_eq!(
@@ -321,6 +352,26 @@ async fn einkauf_kreislauf() {
     let list = db::materials::list(&pool, lv).await.unwrap();
     let m = list.iter().find(|m| m.id == manual.id).unwrap();
     assert_eq!((m.preis.as_deref(), m.preis_ref), (Some("2"), None));
+    // Neu auslesen: Zeilen mit gewähltem Preis bleiben, ihre Dubletten entfallen.
+    db::materials::replace_llm(
+        &pool,
+        lv,
+        "01.0010",
+        &[
+            mat(&format!("BETONPFLASTER {marker}"), "1.2"),
+            mat("Kantenstein 100x25x8", "0.5"),
+        ],
+    )
+    .await
+    .unwrap();
+    let list = db::materials::list(&pool, lv).await.unwrap();
+    assert_eq!(list.len(), 3, "{list:?}");
+    let kept = list.iter().find(|m| m.id == llm_row.id).unwrap();
+    assert_eq!(kept.preis.as_deref(), Some("18.50"));
+    assert!(
+        list.iter()
+            .any(|m| m.bezeichnung == "Kantenstein 100x25x8" && m.source == "llm")
+    );
 
     // Lieferant mit Anfragen lässt sich nicht löschen.
     let err = db::suppliers::delete(&pool, sup.id).await.unwrap_err();

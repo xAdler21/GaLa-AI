@@ -94,11 +94,7 @@ pub fn SuppliersPage() -> impl IntoView {
         list.with(|l| {
             l.as_ref().map(|l| {
                 l.iter()
-                    .filter(|s| {
-                        category
-                            .get()
-                            .is_none_or(|c| s.categories.iter().any(|x| x == c))
-                    })
+                    .filter(|s| category.get().is_none_or(|c| serves(s, c)))
                     .cloned()
                     .collect::<Vec<_>>()
             })

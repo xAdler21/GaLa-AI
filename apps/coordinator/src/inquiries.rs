@@ -42,8 +42,12 @@ const MAX_GROUPS: usize = 50;
 const MAX_ITEMS: usize = 500;
 /// Größe einer hochgeladenen Antwort-Datei.
 const MAX_FILE: usize = 25 * 1024 * 1024;
-/// Text, den das LLM von einer Antwort bekommt; Preise stehen vorn.
+/// Text, den das LLM von einer Antwort bekommt (Betreff, Anhänge, dann Mailtext).
 const MAX_PROMPT_CHARS: usize = 12_000;
+/// So viel Mailtext bleibt immer im Prompt, auch wenn die Anhänge allein reichen würden.
+const MAX_BODY_CHARS: usize = 3_000;
+/// Liste der angefragten Positionen im Prompt, zusätzlich zur Antwort.
+const MAX_ITEM_CHARS: usize = 4_000;
 /// Gespeicherter Mailtext und Anhangstext je Antwort.
 const MAX_STORED_CHARS: usize = 200_000;
 const LLM_TIMEOUT: Duration = Duration::from_secs(600);
@@ -560,6 +564,9 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// Grund für automatische Antworten; sie ändern den Status nicht und werden nicht ausgelesen.
+const AUTO_REPLY: &str = "Automatische Antwort (Abwesenheit oder Unzustellbar): keine Preise";
+
 /// Speichert eine Antwort: Anhänge unter `$GALA_DATA_DIR/inquiries/<id>/<uuid>/`, ihr Text für
 /// das Auslesen, dann den Datensatz. `None`: dieselbe Mail lag schon vor.
 async fn store_reply(
@@ -590,7 +597,8 @@ async fn store_reply(
             .await
             .map_err(|e| format!("Anhang nicht speicherbar: {e}"))?;
         files.push(ReplyFile {
-            name: truncate(&a.name, 200),
+            // jsonb nimmt kein \u0000 an (z. B. aus filename*=UTF-8''preis%00.pdf).
+            name: truncate(&a.name.replace('\0', ""), 200),
             path: rel.join(&file).to_string_lossy().replace('\\', "/"),
             size: a.data.len() as u64,
         });
@@ -616,12 +624,12 @@ async fn store_reply(
         text: &truncate(&text, MAX_STORED_CHARS),
         created_by,
     };
-    let id = db::inquiries::add_reply(&state.db, &new)
-        .await
-        .map_err(|e| format!("Datenbank: {e}"))?;
-    if id.is_none() && !m.attachments.is_empty() {
+    let saved = db::inquiries::add_reply(&state.db, &new, m.auto.then_some(AUTO_REPLY)).await;
+    // Ohne Datensatz gehören die Anhänge zu nichts (sonst bei jedem Abruf ein neuer Ordner).
+    if !matches!(saved, Ok(Some(_))) && !m.attachments.is_empty() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+    let id = saved.map_err(|e| format!("Datenbank: {e}"))?;
     if id.is_some() {
         state.work.notify_waiters();
     }
@@ -704,6 +712,7 @@ async fn add_reply(
                 date: None,
                 body: text,
                 attachments: file.into_iter().collect(),
+                auto: false,
             },
             None,
         ),
@@ -951,6 +960,12 @@ fn to_dec(v: f64, dp: u32) -> Option<Decimal> {
         .map(|d| d.round_dp(dp).normalize())
 }
 
+/// Weicht der Gesamtpreis zu weit von Menge × EP ab? Erlaubt 1 % und die Rundung eines auf
+/// Cent gedruckten EP (bei 10 000 St zu 0,36 statt 0,3645 sind das 45 €).
+pub(crate) fn gp_mismatch(m: f64, ep: f64, gp: f64) -> bool {
+    (m * ep - gp).abs() > (gp.abs() * 0.01).max(m * 0.005 + 0.05)
+}
+
 /// Prüft die ausgelesenen Preise: EP > 0, Gesamtpreis passt zu Menge × EP (sonst weg),
 /// angefragte Position → deren Bezeichnung (die des Lieferanten kommt in den Hinweis).
 fn plausible(out: Vec<PreisOut>, items: &[InquiryItem]) -> Vec<ParsedPrice> {
@@ -963,7 +978,7 @@ fn plausible(out: Vec<PreisOut>, items: &[InquiryItem]) -> Vec<ParsedPrice> {
         if let (Some(m), Some(gp)) = (p.menge, p.gesamtpreis)
             && m > 0.0
             && gp > 0.0
-            && (m * ep - gp).abs() > (gp * 0.01).max(0.05)
+            && gp_mismatch(m, ep, gp)
         {
             continue;
         }
@@ -990,7 +1005,10 @@ fn plausible(out: Vec<PreisOut>, items: &[InquiryItem]) -> Vec<ParsedPrice> {
             ("", Some(it)) => it.einheit.clone(),
             (e, _) => truncate(e, 20),
         };
-        let Some(ep) = to_dec(ep, 4) else { continue };
+        // Auf 0 gerundete Werte verletzen die Prüfungen der Tabelle (ep > 0, mindestmenge > 0).
+        let Some(ep) = to_dec(ep, 4).filter(|d| !d.is_zero()) else {
+            continue;
+        };
         let row = ParsedPrice {
             bezeichnung,
             einheit,
@@ -999,6 +1017,7 @@ fn plausible(out: Vec<PreisOut>, items: &[InquiryItem]) -> Vec<ParsedPrice> {
                 .mindestmenge
                 .filter(|m| m.is_finite() && *m > 0.0 && *m < 1e9)
                 .and_then(|m| to_dec(m, 3))
+                .filter(|d| !d.is_zero())
                 .map(|d| d.to_string()),
             gueltig_bis: NaiveDate::parse_from_str(p.gueltig_bis.trim(), "%Y-%m-%d").ok(),
             hinweis: truncate(&hinweis.join("; "), 2000),
@@ -1011,6 +1030,27 @@ fn plausible(out: Vec<PreisOut>, items: &[InquiryItem]) -> Vec<ParsedPrice> {
         }
     }
     prices
+}
+
+/// Die Vermerke „nicht lesbar“ der Anhänge aus dem gespeicherten Text (siehe [`store_reply`]).
+fn unreadable_notes(text: &str) -> Option<String> {
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("=== Anhang: ") && l.contains(" (nicht lesbar: "))
+        .map(|l| l.trim_start_matches("=== ").trim_end_matches(" ==="))
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// Antwort für den Prompt, höchstens [`MAX_PROMPT_CHARS`]: Anhänge vor dem Mailtext (der
+/// zitiert oft nur die Anfrage), vom Mailtext aber mindestens [`MAX_BODY_CHARS`], falls die
+/// Preise dort stehen und die Anhänge (AGB, Datenblatt) allein das Budget füllen.
+fn answer_text(subject: &str, text: &str, body: &str) -> String {
+    let head = format!("Betreff: {subject}\n\n");
+    let body = body.trim();
+    let reserved = head.chars().count() + body.chars().count().min(MAX_BODY_CHARS) + 2;
+    let text = truncate(text.trim(), MAX_PROMPT_CHARS.saturating_sub(reserved));
+    truncate(&format!("{head}{text}\n\n{body}"), MAX_PROMPT_CHARS)
 }
 
 async fn parse_reply(
@@ -1029,31 +1069,43 @@ async fn parse_reply(
             menge: dec(&i.menge),
         })
         .collect();
+    if r.body.trim().is_empty() && r.text.trim().is_empty() {
+        return Err("Die Antwort enthält keinen lesbaren Text.".into());
+    }
+    // Eigene Budgets: die Liste darf die Antwort nicht verdrängen.
     let mut prompt = String::from("Angefragt:\n");
+    let (mut listed, mut used) = (0, 0);
     for (n, it) in items.iter().enumerate() {
-        prompt.push_str(&format!(
+        let line = format!(
             "{}. {} {} {}\n",
             n + 1,
             de_num(it.menge),
             it.einheit,
             it.bezeichnung
+        );
+        used += line.chars().count();
+        if used > MAX_ITEM_CHARS {
+            break;
+        }
+        prompt.push_str(&line);
+        listed += 1;
+    }
+    if listed < items.len() {
+        prompt.push_str(&format!(
+            "(… {} weitere Positionen nicht aufgeführt)\n",
+            items.len() - listed
         ));
     }
     prompt.push_str(&format!(
-        "\nHeute ist der {}.\n\nAntwort des Lieferanten:\nBetreff: {}\n\n{}\n\n{}",
+        "\nHeute ist der {}.\n\nAntwort des Lieferanten:\n{}",
         Utc::now().format("%Y-%m-%d"),
-        r.subject,
-        r.body.trim(),
-        r.text.trim()
+        answer_text(&r.subject, &r.text, &r.body)
     ));
-    if r.body.trim().is_empty() && r.text.trim().is_empty() {
-        return Err("Die Antwort enthält keinen lesbaren Text.".into());
-    }
-    let prompt = truncate(&prompt, MAX_PROMPT_CHARS);
     let messages = [ChatMessage::system(SYSTEM), ChatMessage::user(prompt)];
     let options = ChatOptions {
         temperature: 0.0,
-        max_tokens: Some(4000),
+        // Je Preiszeile 60–80 Token plus Denkphase; der Slot hat 16k Kontext.
+        max_tokens: Some(10_000),
         dry_multiplier: None,
     };
     let mut result: Result<Antwort, LlmError> = llm
@@ -1068,7 +1120,16 @@ async fn parse_reply(
             .await;
     }
     match result {
-        Ok(a) => Ok(plausible(a.positionen, &items)),
+        Ok(a) => {
+            let prices = plausible(a.positionen, &items);
+            match unreadable_notes(&r.text) {
+                // Sonst stünde ein gescanntes Angebot ohne Hinweis auf „ausgelesen“.
+                Some(notes) if prices.is_empty() => {
+                    Err(truncate(&format!("Keine Preise gefunden. {notes}"), 2000))
+                }
+                _ => Ok(prices),
+            }
+        }
         Err(e @ (LlmError::Deserialize(_) | LlmError::InvalidResponse(_))) => {
             tracing::warn!(reply = %r.id, error = %e, "Antwort: LLM-Ausgabe nicht lesbar");
             Err("Die Ausgabe des Sprachmodells war nicht lesbar. Bitte neu auslesen oder Preise von Hand erfassen.".into())
@@ -1113,7 +1174,19 @@ pub async fn run_parser(
                     () = stop.cancelled() => break,
                 };
                 let res = match &result {
-                    Ok(p) => db::inquiries::finish_reply(&pool, r.id, Ok(p)).await,
+                    Ok(p) => match db::inquiries::finish_reply(&pool, r.id, Ok(p)).await {
+                        // Sonst bliebe die Antwort auf „laeuft“ und ließe sich nicht neu auslesen.
+                        Err(e) => {
+                            tracing::warn!(reply = %r.id, error = %e, "Antworten: Preise nicht speicherbar");
+                            db::inquiries::finish_reply(
+                                &pool,
+                                r.id,
+                                Err("Ergebnis nicht speicherbar. Bitte neu auslesen oder Preise von Hand erfassen."),
+                            )
+                            .await
+                        }
+                        ok => ok,
+                    },
                     Err(e) => db::inquiries::finish_reply(&pool, r.id, Err(e)).await,
                 };
                 if let Err(e) = res {
@@ -1179,15 +1252,64 @@ mod tests {
                 out(0, "", 5.0, None, None),
                 out(7, "Sand 0/2", -1.0, None, None),
                 out(1, "Mineralgemisch 0/32 Kalkstein", 18.5, None, None),
+                // EP auf Cent gedruckt (intern 0,3645): GP passt trotzdem.
+                out(0, "Klinker NF rot", 0.36, Some(10_000.0), Some(3645.0)),
+                // Rundet auf 0: würde die Prüfung ep > 0 der Tabelle verletzen.
+                out(0, "Kleinteil", 0.00004, None, None),
+                PreisOut {
+                    mindestmenge: Some(0.0004),
+                    ..out(0, "Rasengitter", 4.0, None, None)
+                },
             ],
             &items,
         );
-        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p.len(), 4, "{p:?}");
         assert_eq!(p[0].bezeichnung, "Schotter 0/32");
         assert_eq!(p[0].ep, "18.5");
         assert_eq!(p[0].hinweis, "Angeboten: Mineralgemisch 0/32 Kalkstein");
         assert_eq!(p[0].gueltig_bis, NaiveDate::from_ymd_opt(2027, 3, 31));
         assert_eq!(p[1].bezeichnung, "Frachtpauschale");
+        assert_eq!(
+            (p[2].bezeichnung.as_str(), p[2].ep.as_str()),
+            ("Klinker NF rot", "0.36")
+        );
+        assert_eq!(
+            (p[3].bezeichnung.as_str(), p[3].mindestmenge.as_deref()),
+            ("Rasengitter", None)
+        );
+        assert!(gp_mismatch(10.0, 24.0, 999.0) && !gp_mismatch(12.0, 108.75, 1305.0));
+    }
+
+    #[test]
+    fn unreadable_attachments_are_reported() {
+        let text = "=== Anhang: preise.csv ===\nSplitt;22,00\n\n\
+                    === Anhang: scan.pdf (nicht lesbar: PDF ohne Textebene (Scan): Preise bitte \
+                    von Hand erfassen) ===\n\n";
+        assert_eq!(
+            unreadable_notes(text).as_deref(),
+            Some(
+                "Anhang: scan.pdf (nicht lesbar: PDF ohne Textebene (Scan): Preise bitte von \
+                 Hand erfassen)"
+            )
+        );
+        assert_eq!(unreadable_notes("=== Anhang: preise.csv ===\nSplitt"), None);
+    }
+
+    #[test]
+    fn answer_keeps_mail_body_next_to_long_attachments() {
+        let agb = "A".repeat(20_000);
+        let body = format!("Splitt 2/5: 22,00 EUR/t\n{}", "> Zitat\n".repeat(2_000));
+        let a = answer_text("AW: ANF-2026-0001", &agb, &body);
+        assert_eq!(a.chars().count(), MAX_PROMPT_CHARS);
+        assert!(
+            a.starts_with("Betreff: AW: ANF-2026-0001\n\nAAA"),
+            "{a:.40}"
+        );
+        assert!(a.contains("A\n\nSplitt 2/5: 22,00 EUR/t\n"));
+        // Kurze Anhänge: der Mailtext füllt den Rest, ohne Anhang bekommt er alles.
+        let a = answer_text("x", "Anhang", &body);
+        assert!(a.contains("Anhang\n\nSplitt") && a.chars().count() == MAX_PROMPT_CHARS);
+        assert_eq!(answer_text("x", "", "Preis 5"), "Betreff: x\n\n\n\nPreis 5");
     }
 
     #[test]

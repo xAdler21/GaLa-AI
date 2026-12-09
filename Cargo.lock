@@ -955,6 +955,7 @@ dependencies = [
  "rand 0.10.3",
  "retrieval",
  "rpassword",
+ "rust_xlsxwriter",
  "rustls",
  "rustls-native-certs",
  "semver",
@@ -972,6 +973,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]

@@ -37,8 +37,12 @@ pub fn inquiry_to_xlsx(s: &InquirySheet) -> Result<Vec<u8>, ExportError> {
         .set_background_color(Color::RGB(0xD9E1F2))
         .set_border_bottom(FormatBorder::Thin);
     let text = Format::new().set_text_wrap().set_align(FormatAlign::Top);
+    // '#,##0.###' zeigt ganze Zahlen mit Komma am Ende („120,“).
     let menge = Format::new()
         .set_num_format("#,##0.###")
+        .set_align(FormatAlign::Top);
+    let menge_ganz = Format::new()
+        .set_num_format("#,##0")
         .set_align(FormatAlign::Top);
     let input = Format::new()
         .set_num_format("#,##0.00")
@@ -99,7 +103,12 @@ pub fn inquiry_to_xlsx(s: &InquirySheet) -> Result<Vec<u8>, ExportError> {
     for (n, (r, it)) in (1u32..).zip((hr + 1..).zip(&s.items)) {
         sh.write_number(r, 0, n)?;
         sh.write_string_with_format(r, 1, &it.bezeichnung, &text)?;
-        sh.write_number_with_format(r, 2, it.menge.to_f64().unwrap_or_default(), &menge)?;
+        let fmt = if it.menge.round_dp(3).fract().is_zero() {
+            &menge_ganz
+        } else {
+            &menge
+        };
+        sh.write_number_with_format(r, 2, it.menge.to_f64().unwrap_or_default(), fmt)?;
         sh.write_string(r, 3, &it.einheit)?;
         sh.write_blank(r, 4, &input)?;
         let excel_row = r + 1;

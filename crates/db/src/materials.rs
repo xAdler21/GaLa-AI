@@ -108,7 +108,9 @@ pub async fn delete(pool: &PgPool, lv_id: Uuid, id: Uuid) -> Result<bool, sqlx::
     Ok(res.rows_affected() > 0)
 }
 
-/// Ersetzt die ausgelesenen Zeilen einer Position; von Hand erfasste bleiben.
+/// Ersetzt die ausgelesenen Zeilen einer Position. Von Hand erfasste und solche mit einem in der
+/// Aufgliederung gewählten Preis bleiben; neue Zeilen, die eine davon doppeln (gleiche
+/// Bezeichnung und Einheit), entfallen.
 pub async fn replace_llm(
     pool: &PgPool,
     lv_id: Uuid,
@@ -116,11 +118,14 @@ pub async fn replace_llm(
     rows: &[MaterialData],
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM lv_material WHERE lv_id = $1 AND oz = $2 AND source = 'llm'")
-        .bind(lv_id)
-        .bind(oz)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM lv_material \
+         WHERE lv_id = $1 AND oz = $2 AND source = 'llm' AND preis IS NULL",
+    )
+    .bind(lv_id)
+    .bind(oz)
+    .execute(&mut *tx)
+    .await?;
     let col = |f: fn(&MaterialData) -> &str| -> Vec<String> {
         rows.iter().map(|r| f(r).replace('\0', "")).collect()
     };
@@ -130,7 +135,10 @@ pub async fn replace_llm(
          SELECT $1, u.oz, u.kategorie, u.bezeichnung, u.einheit, u.menge::numeric, \
                 u.verlust::numeric, 'llm' \
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) \
-              AS u(oz, kategorie, bezeichnung, einheit, menge, verlust)",
+              AS u(oz, kategorie, bezeichnung, einheit, menge, verlust) \
+         WHERE NOT EXISTS (SELECT 1 FROM lv_material m WHERE m.lv_id = $1 AND m.oz = u.oz \
+                             AND lower(m.bezeichnung) = lower(u.bezeichnung) \
+                             AND m.einheit = u.einheit)",
     )
     .bind(lv_id)
     .bind(col(|r| &r.oz))
